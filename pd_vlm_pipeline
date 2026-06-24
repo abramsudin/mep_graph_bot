@@ -1,0 +1,2669 @@
+import io
+import re
+import base64
+import json as _json
+import hashlib
+import sqlite3
+import time
+from pathlib import Path
+from typing import Optional, List, Dict, Tuple, Any
+from collections import Counter
+import threading
+
+import streamlit as st
+import fitz
+
+try:
+    from PIL import Image
+    PIL_AVAILABLE = True
+except ImportError:
+    PIL_AVAILABLE = False
+    st.error("Pillow not installed. Run: pip install Pillow")
+
+try:
+    from docx import Document as DocxDocument
+    from docx.oxml.ns import qn
+    DOCX_AVAILABLE = True
+except ImportError:
+    DOCX_AVAILABLE = False
+
+# ── GPU-ONLY VLM IMPORTS ─────────────────────────────────────
+import torch
+
+if not torch.cuda.is_available():
+    st.error(
+        "🚫 **No CUDA GPU detected.**\n\n"
+        "This application requires a CUDA-capable GPU. "
+        "CPU inference is not supported. "
+        "Please run on a machine with a compatible NVIDIA GPU."
+    )
+    st.stop()
+
+from transformers import (
+    Qwen2_5_VLForConditionalGeneration,
+    AutoProcessor,
+    BitsAndBytesConfig,
+)
+
+try:
+    from qwen_vl_utils import process_vision_info
+    QWEN_VL_UTILS_AVAILABLE = True
+except ImportError:
+    QWEN_VL_UTILS_AVAILABLE = False
+
+# ── GPU constants ────────────────────────────────────────────
+_DEVICE = "cuda"
+_DTYPE  = torch.bfloat16
+BATCH_SIZE   = 1
+MAX_IMAGE_PX =336
+
+@st.cache_resource(show_spinner="Loading Qwen2.5-VL-7B-Instruct (4-bit NF4) onto GPU…")
+def _load_model():
+    if not QWEN_VL_UTILS_AVAILABLE:
+        st.error("qwen_vl_utils not found. Run: pip install qwen-vl-utils")
+        st.stop()
+
+    model_name = "Qwen/Qwen2.5-VL-7B-Instruct"
+
+    # ── only runs ONCE, guaranteed by @st.cache_resource ──
+    print("=" * 50)
+    print(f"[fig_inspector] GPU name       : {torch.cuda.get_device_name(0)}")
+    print(f"[fig_inspector] GPU mem alloc  : {torch.cuda.memory_allocated(0) / 1e6:.1f} MB")
+    print(f"[fig_inspector] Device         : {_DEVICE}")
+    print(f"[fig_inspector] dtype          : {_DTYPE}")
+    print(f"[fig_inspector] qwen_vl_utils  : {'ok' if QWEN_VL_UTILS_AVAILABLE else 'MISSING'}")
+    print(f"[fig_inspector] batch size     : {BATCH_SIZE}")
+    print(f"[fig_inspector] max image px   : {MAX_IMAGE_PX}")
+    print(f"[fig_inspector] Loading {model_name} with 4-bit NF4 quantisation…")
+    print("=" * 50)
+
+    bnb_cfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=_DTYPE,
+        bnb_4bit_use_double_quant=True,
+    )
+    # ... rest unchanged
+
+# ============================================================
+# PAGE CONFIG
+# ============================================================
+
+st.set_page_config(
+    page_title="Figure Inspector + VLM",
+    page_icon="🔍",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@300;400;500;600&display=swap');
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
+    background: #0d0d0d !important;
+    color: #e8e6e0 !important;
+    font-family: 'IBM Plex Sans', sans-serif !important;
+}
+[data-testid="stToolbar"], [data-testid="stDecoration"],
+footer, header, [data-testid="stHeader"] { display: none !important; }
+[data-testid="stMain"] .block-container {
+    padding: 2rem 2rem 4rem !important;
+    max-width: 100% !important;
+}
+[data-testid="stSidebar"] {
+    background: #111111 !important;
+    border-right: 1px solid #1f1f1f !important;
+}
+[data-testid="stSidebar"] * { color: #e8e6e0 !important; }
+h1, h2, h3 {
+    font-family: 'IBM Plex Mono', monospace !important;
+    letter-spacing: -0.02em;
+}
+.stats-bar {
+    background: #111; border: 1px solid #1f1f1f; border-radius: 4px;
+    padding: 12px 20px; display: flex; gap: 32px; margin-bottom: 24px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 12px;
+    align-items: center; flex-wrap: wrap;
+}
+.stat-item { display: flex; flex-direction: column; gap: 3px; }
+.stat-label { color: #444; font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; }
+.stat-value { color: #c8ff00; font-size: 18px; font-weight: 600; }
+.stat-value.gray { color: #666; }
+.empty-state { text-align: center; padding: 80px 20px; font-family: 'IBM Plex Mono', monospace; color: #333; }
+.empty-state .big { font-size: 48px; color: #1f1f1f; margin-bottom: 16px; }
+.empty-state .msg { font-size: 13px; line-height: 1.6; }
+.stSelectbox > div > div {
+    background: #1a1a1a !important; border: 1px solid #333 !important;
+    color: #e8e6e0 !important; font-family: 'IBM Plex Mono', monospace !important;
+    font-size: 12px !important; border-radius: 3px !important;
+}
+[data-testid="stTextInput"] input {
+    background: #1a1a1a !important; border: 1px solid #333 !important;
+    color: #e8e6e0 !important; font-family: 'IBM Plex Mono', monospace !important;
+    font-size: 11px !important; border-radius: 3px !important;
+}
+[data-testid="stTextInput"] input:focus {
+    border-color: #c8ff00 !important;
+    box-shadow: 0 0 0 1px rgba(200,255,0,0.2) !important;
+}
+[data-testid="stFileUploader"] section { background: #1a1a1a !important; }
+[data-testid="stExpander"] {
+    background: #141414 !important; border: 1px solid #222 !important; border-radius: 4px !important;
+}
+[data-testid="stExpander"] summary { color: #888 !important; font-size: 11px !important; font-family: 'IBM Plex Mono', monospace !important; }
+.stCheckbox label { font-size: 12px !important; color: #888 !important; }
+div[data-testid="stHorizontalBlock"] { gap: 12px !important; }
+.stImage img { border-radius: 2px; }
+[data-testid="stWarning"] { background: #1a1500 !important; border-color: #665500 !important; color: #ffcc00 !important; }
+[data-testid="stSuccess"] { background: #001a0d !important; border-color: #005c29 !important; color: #00e676 !important; }
+[data-testid="stInfo"]    { background: #001a33 !important; border-color: #004080 !important; color: #4da6ff !important; }
+[data-testid="stError"]   { background: #1a0000 !important; border-color: #660000 !important; color: #ff4444 !important; }
+[data-testid="stProgress"] > div > div { background: #c8ff00 !important; }
+.stButton > button {
+    background: #c8ff00 !important; color: #0d0d0d !important; border: none !important;
+    border-radius: 3px !important; font-family: 'IBM Plex Mono', monospace !important;
+    font-weight: 600 !important; font-size: 12px !important;
+    letter-spacing: 0.05em !important; padding: 0.6rem 1.4rem !important; width: 100% !important;
+}
+.stButton > button:hover { opacity: 0.85 !important; }
+.page-title { font-family: 'IBM Plex Mono', monospace; font-size: 22px; font-weight: 600; color: #e8e6e0; letter-spacing: -0.03em; margin-bottom: 4px; }
+.page-subtitle { font-family: 'IBM Plex Sans', sans-serif; font-size: 13px; color: #444; margin-bottom: 28px; }
+.accent { color: #c8ff00; }
+.stage-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; letter-spacing: 0.08em;
+    color: #c8ff00; background: rgba(200,255,0,0.06);
+    border: 1px solid rgba(200,255,0,0.2);
+    padding: 3px 10px; border-radius: 99px; margin-bottom: 10px;
+}
+.stage-dot {
+    width: 5px; height: 5px; border-radius: 50%; background: #c8ff00;
+    animation: pulse 1.5s infinite;
+}
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+.verdict-banner {
+    border-radius: 4px; padding: 12px 16px; margin-bottom: 10px;
+    display: flex; align-items: center; gap: 12px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+}
+.verdict-banner.is-cad   { background: rgba(123,92,240,0.08); border: 1px solid rgba(123,92,240,0.25); }
+.verdict-banner.is-bim   { background: rgba(16,185,129,0.08); border: 1px solid rgba(16,185,129,0.25); }
+.verdict-banner.not-cad  { background: rgba(80,80,80,0.08);   border: 1px solid rgba(80,80,80,0.2); }
+.verdict-banner.uncertain{ background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.25); }
+.verdict-icon { font-size: 1.4rem; }
+.verdict-label { font-size: 9px; letter-spacing: 0.15em; color: #555; margin-bottom: 2px; }
+.verdict-value { font-size: 13px; font-weight: 700; color: #e8e6e0; }
+.verdict-reason { font-size: 10px; color: #666; margin-top: 2px; }
+.conf-wrap { margin: 4px 0 10px; }
+.conf-label { display: flex; justify-content: space-between; font-family: 'IBM Plex Mono', monospace; font-size: 10px; color: #666; margin-bottom: 4px; }
+.conf-label strong { color: #aaa; }
+.conf-bar-bg { background: rgba(255,255,255,0.05); border-radius: 99px; height: 4px; overflow: hidden; }
+.conf-bar-fill { height: 100%; border-radius: 99px; }
+.conf-high { background: linear-gradient(90deg, #c8ff00, #00e676); }
+.conf-mid  { background: linear-gradient(90deg, #f59e0b, #ef4444); }
+.conf-low  { background: #ef4444; }
+.disc-badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; border-radius: 99px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 600; margin-bottom: 8px;
+}
+.disc-mechanical   { background: rgba(239,68,68,0.12);  border: 1px solid rgba(239,68,68,0.3);  color: #f87171; }
+.disc-electrical   { background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.3); color: #fbbf24; }
+.disc-hvac         { background: rgba(16,185,129,0.12); border: 1px solid rgba(16,185,129,0.3); color: #34d399; }
+.disc-piping       { background: rgba(59,130,246,0.12); border: 1px solid rgba(59,130,246,0.3); color: #60a5fa; }
+.disc-plumbing     { background: rgba(6,182,212,0.12);  border: 1px solid rgba(6,182,212,0.3);  color: #22d3ee; }
+.disc-fire         { background: rgba(239,68,68,0.12);  border: 1px solid rgba(239,68,68,0.3);  color: #f87171; }
+.disc-electronics  { background: rgba(139,92,246,0.12); border: 1px solid rgba(139,92,246,0.3); color: #a78bfa; }
+.disc-uncertain    { background: rgba(100,100,100,0.1); border: 1px solid rgba(100,100,100,0.2); color: #666; }
+.er-entity-row {
+    display: flex; align-items: flex-start; gap: 8px;
+    padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.03); font-size: 11px;
+}
+.er-entity-row:last-child { border-bottom: none; }
+.er-entity-name { font-family: 'IBM Plex Mono', monospace; font-size: 10px; color: #c8ff00; min-width: 110px; flex-shrink: 0; }
+.er-entity-type {
+    font-family: 'IBM Plex Mono', monospace; font-size: 9px;
+    padding: 1px 6px; border-radius: 99px;
+    background: rgba(200,255,0,0.06); border: 1px solid rgba(200,255,0,0.15); color: #888;
+    white-space: nowrap; margin-right: 6px; align-self: center;
+}
+.er-entity-desc { color: #555; font-size: 10px; flex: 1; }
+.er-relation-row {
+    display: flex; align-items: center; gap: 5px;
+    padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.03); font-size: 10px; flex-wrap: wrap;
+}
+.er-relation-row:last-child { border-bottom: none; }
+.er-node {
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; color: #e8e6e0;
+    background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);
+    padding: 1px 6px; border-radius: 4px;
+}
+.er-arrow {
+    font-family: 'IBM Plex Mono', monospace; font-size: 9px; color: #c8ff00;
+    background: rgba(200,255,0,0.05); border: 1px solid rgba(200,255,0,0.15);
+    padding: 1px 6px; border-radius: 99px; white-space: nowrap;
+}
+.vlm-fig-header {
+    background: #111; border: 1px solid #1f1f1f; border-left: 3px solid #c8ff00;
+    border-radius: 3px; padding: 10px 14px; margin: 20px 0 12px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 600; color: #c8ff00;
+}
+.vlm-fig-header span { color: #444; font-weight: 400; font-size: 11px; margin-left: 10px; }
+.feature-tag {
+    display: inline-block; font-family: 'IBM Plex Mono', monospace; font-size: 9px;
+    padding: 1px 7px; border-radius: 99px; margin: 2px 3px 2px 0;
+    background: rgba(200,255,0,0.05); border: 1px solid rgba(200,255,0,0.15); color: #888;
+}
+.summary-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 8px; }
+.summary-cell {
+    background: rgba(255,255,255,0.02); border: 1px solid #1f1f1f; border-radius: 3px; padding: 10px 12px;
+}
+.summary-cell-label { font-family: 'IBM Plex Mono', monospace; font-size: 9px; letter-spacing: 0.12em; color: #444; text-transform: uppercase; margin-bottom: 4px; }
+.summary-cell-value { font-family: 'IBM Plex Mono', monospace; font-size: 13px; font-weight: 700; color: #c8ff00; }
+.summary-cell-sub   { font-size: 9px; color: #444; margin-top: 2px; font-family: 'IBM Plex Mono', monospace; }
+.dim-badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 9px; border-radius: 99px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 700; margin-bottom: 8px;
+}
+.dim-2d { background: rgba(59,130,246,0.12); border: 1px solid rgba(59,130,246,0.3); color: #60a5fa; }
+.dim-3d { background: rgba(16,185,129,0.12); border: 1px solid rgba(16,185,129,0.3); color: #34d399; }
+.dim-uncertain { background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.3); color: #fbbf24; }
+.halt-banner {
+    background: rgba(239,68,68,0.08); border: 1px solid rgba(239,68,68,0.35); border-radius: 4px;
+    padding: 16px 20px; margin: 16px 0;
+    font-family: 'IBM Plex Mono', monospace; font-size: 12px; color: #f87171;
+}
+.halt-banner .halt-title { font-size: 13px; font-weight: 700; margin-bottom: 6px; }
+.halt-banner .halt-sub   { font-size: 11px; color: #666; margin-top: 6px; line-height: 1.6; }
+.cache-bar {
+    background: rgba(200,255,0,0.04); border: 1px solid rgba(200,255,0,0.18);
+    border-radius: 4px; padding: 14px 18px; margin-bottom: 18px;
+    display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
+    font-family: 'IBM Plex Mono', monospace;
+}
+.cache-bar-count { font-size: 28px; font-weight: 700; color: #c8ff00; line-height: 1; }
+.cache-bar-label { font-size: 10px; color: #555; letter-spacing: 0.1em; text-transform: uppercase; margin-top: 3px; }
+.cache-bar-divider { width: 1px; height: 36px; background: #1f1f1f; }
+.cache-bar-msg { font-size: 12px; color: #666; flex: 1; }
+.cache-bar-msg strong { color: #aaa; }
+.cached-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 9px; font-weight: 700;
+    padding: 2px 8px; border-radius: 99px;
+    background: rgba(200,255,0,0.08); border: 1px solid rgba(200,255,0,0.3); color: #c8ff00;
+}
+.new-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 9px; font-weight: 700;
+    padding: 2px 8px; border-radius: 99px;
+    background: rgba(59,130,246,0.1); border: 1px solid rgba(59,130,246,0.3); color: #60a5fa;
+}
+.gpu-badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 700;
+    padding: 4px 12px; border-radius: 99px;
+    background: rgba(200,255,0,0.08); border: 1px solid rgba(200,255,0,0.3); color: #c8ff00;
+    margin-bottom: 12px;
+}
+.timing-panel {
+    background: #0a0a0a; border: 1px solid #1a2a00; border-radius: 4px;
+    padding: 14px 18px; margin: 12px 0;
+    font-family: 'IBM Plex Mono', monospace;
+}
+.timing-panel-title {
+    font-size: 10px; letter-spacing: 0.12em; text-transform: uppercase;
+    color: #3a5000; margin-bottom: 12px;
+}
+.timing-row {
+    display: flex; align-items: center; gap: 10px; margin-bottom: 7px;
+}
+.timing-label { font-size: 10px; color: #555; min-width: 150px; }
+.timing-bar-bg { flex: 1; background: rgba(255,255,255,0.04); border-radius: 99px; height: 3px; overflow: hidden; }
+.timing-bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #3a5000, #c8ff00); transition: width 0.3s ease; }
+.timing-val { font-size: 10px; color: #c8ff00; font-weight: 700; min-width: 52px; text-align: right; }
+.timing-total {
+    border-top: 1px solid #1a2a00; margin-top: 10px; padding-top: 10px;
+    display: flex; justify-content: space-between; align-items: center;
+}
+.timing-total-label { font-size: 10px; color: #444; }
+.timing-total-val { font-size: 16px; font-weight: 700; color: #c8ff00; }
+.batch-header {
+    background: #0d1800; border: 1px solid #1a3000; border-radius: 4px;
+    padding: 10px 16px; margin: 16px 0 8px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #7aaa00;
+    display: flex; align-items: center; gap: 12px;
+}
+.batch-num { font-size: 16px; font-weight: 700; color: #c8ff00; }
+.quant-badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 700;
+    padding: 3px 10px; border-radius: 99px;
+    background: rgba(139,92,246,0.12); border: 1px solid rgba(139,92,246,0.35); color: #a78bfa;
+    margin-bottom: 12px;
+}
+/* ── KG-specific styles ── */
+.kg-stat-grid {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 16px 0;
+}
+.kg-stat-cell {
+    background: #0d1a00; border: 1px solid #1a3000; border-radius: 4px; padding: 14px 16px;
+}
+.kg-stat-label { font-family: 'IBM Plex Mono', monospace; font-size: 9px; letter-spacing: 0.12em; color: #3a5000; text-transform: uppercase; margin-bottom: 4px; }
+.kg-stat-value { font-family: 'IBM Plex Mono', monospace; font-size: 22px; font-weight: 700; color: #c8ff00; }
+.kg-stat-sub   { font-size: 10px; color: #3a5000; margin-top: 2px; font-family: 'IBM Plex Mono', monospace; }
+.kg-pass-row {
+    display: flex; align-items: center; gap: 12px;
+    padding: 8px 14px; border-bottom: 1px solid #111;
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+}
+.kg-pass-num {
+    font-size: 9px; font-weight: 700; letter-spacing: 0.1em;
+    background: rgba(200,255,0,0.08); border: 1px solid rgba(200,255,0,0.2);
+    color: #c8ff00; padding: 2px 8px; border-radius: 99px; white-space: nowrap;
+}
+.kg-pass-label { color: #888; flex: 1; }
+.kg-pass-val   { color: #c8ff00; font-weight: 700; }
+.kg-entity-row {
+    display: flex; align-items: center; gap: 8px;
+    padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.03);
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px;
+}
+.kg-cid  { color: #3a5000; font-size: 9px; min-width: 130px; }
+.kg-name { color: #c8ff00; min-width: 160px; }
+.kg-type {
+    font-size: 9px; padding: 1px 6px; border-radius: 99px;
+    background: rgba(200,255,0,0.06); border: 1px solid rgba(200,255,0,0.12); color: #555;
+    white-space: nowrap;
+}
+.kg-count { color: #444; font-size: 9px; margin-left: auto; }
+.kg-rel-row {
+    display: flex; align-items: center; gap: 6px;
+    padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.03);
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; flex-wrap: wrap;
+}
+.kg-rel-src  { color: #c8ff00; background: rgba(200,255,0,0.05); border: 1px solid rgba(200,255,0,0.15); padding: 1px 7px; border-radius: 4px; }
+.kg-rel-type { color: #888; background: rgba(255,255,255,0.03); border: 1px solid #222; padding: 1px 7px; border-radius: 99px; font-size: 9px; }
+.kg-rel-tgt  { color: #c8ff00; background: rgba(200,255,0,0.05); border: 1px solid rgba(200,255,0,0.15); padding: 1px 7px; border-radius: 4px; }
+.kg-rel-fig  { color: #333; font-size: 9px; margin-left: auto; }
+</style>
+""", unsafe_allow_html=True)
+
+
+# ============================================================
+# MODEL SINGLETON — 4-bit NF4 quantisation, GPU ONLY
+# ============================================================
+
+@st.cache_resource(show_spinner="Loading Qwen2.5-VL-7B-Instruct (4-bit NF4) onto GPU…")
+def _load_model():
+    if not QWEN_VL_UTILS_AVAILABLE:
+        st.error("qwen_vl_utils not found. Run: pip install qwen-vl-utils")
+        st.stop()
+
+    model_name = "Qwen/Qwen2.5-VL-7B-Instruct"
+    print(f"[fig_inspector] Loading {model_name} with 4-bit NF4 quantisation…")
+
+    bnb_cfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=_DTYPE,
+        bnb_4bit_use_double_quant=True,
+    )
+
+    processor = AutoProcessor.from_pretrained(model_name)
+    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+        model_name,
+        quantization_config=bnb_cfg,
+        device_map="cuda",
+        low_cpu_mem_usage=True,
+    )
+    model.eval()
+
+    print(
+        f"[fig_inspector] GPU mem after 4-bit load : "
+        f"{torch.cuda.memory_allocated(0) / 1e6:.1f} MB"
+    )
+    return model, processor
+
+
+_MODEL, _PROCESSOR = _load_model()
+
+
+# ============================================================
+# IMAGE RESIZE HELPER
+# ============================================================
+
+def resize_for_vlm(pil_img: Image.Image, max_px: int = MAX_IMAGE_PX) -> Image.Image:
+    w, h = pil_img.size
+    if max(w, h) <= max_px:
+        return pil_img
+    scale = max_px / max(w, h)
+    new_w = max(1, int(w * scale))
+    new_h = max(1, int(h * scale))
+    return pil_img.resize((new_w, new_h), Image.LANCZOS)
+
+
+# ============================================================
+# SQLITE CACHE LAYER
+# ============================================================
+
+DB_PATH = Path("fig_inspector_cache.db")
+_DB_LOCK = threading.Lock()
+
+
+def _get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
+
+
+def init_db() -> None:
+    with _DB_LOCK, _get_conn() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS fig_results (
+                doc_hash    TEXT NOT NULL,
+                doc_name    TEXT NOT NULL,
+                fig_num     TEXT NOT NULL,
+                fig_desc    TEXT,
+                page_num    INTEGER,
+                img_w       INTEGER,
+                img_h       INTEGER,
+                stage_ac    TEXT,
+                stage_de    TEXT,
+                img_b64     TEXT,
+                model_id    TEXT,
+                ts          TEXT DEFAULT (datetime('now')),
+                PRIMARY KEY (doc_hash, fig_num)
+            )
+        """)
+        conn.commit()
+
+
+def doc_hash(file_bytes: bytes) -> str:
+    return hashlib.sha256(file_bytes).hexdigest()[:16]
+
+
+def cache_save(dh: str, doc_name: str, result: Dict, img_b64: str, model_id: str) -> None:
+    with _DB_LOCK, _get_conn() as conn:
+        conn.execute("""
+            INSERT OR REPLACE INTO fig_results
+              (doc_hash, doc_name, fig_num, fig_desc, page_num, img_w, img_h,
+               stage_ac, stage_de, img_b64, model_id)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        """, (
+            dh, doc_name,
+            result.get("fig_num", ""),
+            result.get("fig_desc", ""),
+            result.get("page"),
+            result.get("width"),
+            result.get("height"),
+            _json.dumps(result.get("stage_ac") or {}),
+            _json.dumps(result.get("stage_de") or {}),
+            img_b64,
+            model_id,
+        ))
+        conn.commit()
+
+
+def cache_load_all(dh: str) -> Dict[str, Dict]:
+    out: Dict[str, Dict] = {}
+    with _get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM fig_results WHERE doc_hash=? ORDER BY CAST(fig_num AS REAL)",
+            (dh,)
+        ).fetchall()
+    for row in rows:
+        r = dict(row)
+        out[r["fig_num"]] = {
+            "fig_num":  r["fig_num"],
+            "fig_desc": r["fig_desc"],
+            "page":     r["page_num"],
+            "width":    r["img_w"],
+            "height":   r["img_h"],
+            "stage_ac": _json.loads(r["stage_ac"] or "{}"),
+            "stage_de": _json.loads(r["stage_de"] or "{}"),
+            "img_b64":  r["img_b64"],
+            "model_id": r["model_id"],
+            "ts":       r["ts"],
+        }
+    return out
+
+
+def cache_delete_fig(dh: str, fig_num: str) -> None:
+    with _DB_LOCK, _get_conn() as conn:
+        conn.execute("DELETE FROM fig_results WHERE doc_hash=? AND fig_num=?", (dh, fig_num))
+        conn.commit()
+
+
+def cache_delete_doc(dh: str) -> None:
+    with _DB_LOCK, _get_conn() as conn:
+        conn.execute("DELETE FROM fig_results WHERE doc_hash=?", (dh,))
+        conn.commit()
+
+
+init_db()
+
+
+# ============================================================
+# PDF / DOCX HELPERS
+# ============================================================
+
+_FIG_CAPTION_RE = re.compile(
+    r'(?:Figure|Fig\.?)\s+(\d+(?:[.\-]\d+)?(?:[a-zA-Z])?)\s*[:\-\u2013\u2014.]?\s*(.*)',
+    re.IGNORECASE)
+_MIN_CONTENT_W = 100
+_MIN_CONTENT_H = 80
+
+
+def _extract_figure_captions(page: Any) -> List[Dict]:
+    captions: List[Dict] = []
+    for block in page.get_text("blocks"):
+        text = block[4].strip()
+        m = _FIG_CAPTION_RE.search(text)
+        if m:
+            captions.append({
+                "fig_num":     m.group(1).strip(),
+                "description": m.group(2).strip()[:200],
+                "y_top":       float(block[1]),
+                "y_bottom":    float(block[3]),
+            })
+    return captions
+
+
+def _assign_caption(img_bbox: Tuple, captions: List[Dict]) -> Optional[Dict]:
+    img_top, img_bottom = img_bbox[1], img_bbox[3]
+    best, best_dist = None, float("inf")
+    for cap in captions:
+        dist_below = cap["y_top"] - img_bottom
+        dist_above = img_top - cap["y_bottom"]
+        if 0 <= dist_below < 250 and dist_below < best_dist:
+            best_dist, best = dist_below, cap
+        elif 0 <= dist_above < 80 and dist_above < best_dist:
+            best_dist, best = dist_above, cap
+    return best
+
+
+def _parse_printed_page_number(page_text: str) -> Optional[int]:
+    if not page_text:
+        return None
+    m = re.search(r'\bPage\s+(\d+)\s+of\s+\d+', page_text, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    m = re.search(r'(?:^|\n)\s*[Pp][Aa][Gg][Ee]\s+(\d{1,4})\s*(?:\n|$)', page_text)
+    if m:
+        return int(m.group(1))
+    for line in page_text.split('\n'):
+        stripped = line.strip()
+        if re.fullmatch(r'\d{1,4}', stripped):
+            val = int(stripped)
+            if 1 <= val <= 9999:
+                return val
+    m = re.search(r'(?:^|\n)\s*[-|]\s*(\d{1,4})\s*[-|]\s*(?:\n|$)', page_text)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def extract_from_pdf(file_bytes: bytes) -> Dict:
+    images: List[Dict] = []
+    try:
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        for page_num in range(doc.page_count):
+            page = doc[page_num]
+            page_text = ""
+            try:
+                page_text = page.get_text("text")
+            except Exception:
+                pass
+            doc_page = _parse_printed_page_number(page_text) or (page_num + 1)
+            captions = _extract_figure_captions(page)
+            if not captions:
+                continue
+            try:
+                img_infos = page.get_image_info(xrefs=True)
+            except TypeError:
+                try:
+                    img_infos = page.get_image_info()
+                except Exception:
+                    continue
+            except Exception:
+                continue
+
+            content_imgs = [
+                i for i in img_infos
+                if i.get("width", 0) >= _MIN_CONTENT_W and i.get("height", 0) >= _MIN_CONTENT_H
+            ]
+            content_imgs.sort(key=lambda x: x["bbox"][1])
+
+            for info in content_imgs:
+                caption = _assign_caption(info["bbox"], captions)
+                if not caption:
+                    continue
+                xref = info.get("xref") or info.get("xref_n")
+                if not xref:
+                    try:
+                        for img_tuple in page.get_images(full=True):
+                            candidate_xref = img_tuple[0]
+                            if candidate_xref:
+                                xref = candidate_xref
+                                break
+                    except Exception:
+                        pass
+                if not xref:
+                    continue
+                try:
+                    base_image = doc.extract_image(xref)
+                    img_bytes_raw = base_image.get("image", b"")
+                    if not img_bytes_raw:
+                        continue
+                    pil_img = Image.open(io.BytesIO(img_bytes_raw)).convert("RGB")
+                    images.append({
+                        "page":              page_num + 1,
+                        "doc_page":          doc_page,
+                        "index":             xref,
+                        "image":             pil_img,
+                        "width":             pil_img.width,
+                        "height":            pil_img.height,
+                        "_spatial_fig_num":  caption["fig_num"],
+                        "_spatial_fig_desc": caption["description"],
+                    })
+                except Exception:
+                    pass
+        doc.close()
+        return {"success": True, "images": images, "image_count": len(images)}
+    except Exception as e:
+        return {"success": False, "error": str(e), "images": [], "image_count": 0}
+
+
+def extract_from_docx(file_bytes: bytes) -> Dict:
+    images: List[Dict] = []
+    if not DOCX_AVAILABLE:
+        return {"success": False, "error": "python-docx not installed.", "images": [], "image_count": 0}
+    try:
+        doc = DocxDocument(io.BytesIO(file_bytes))
+        ordered_items: List[Dict] = []
+        for para in doc.paragraphs:
+            text = para.text.strip()
+            for elem in para._element.iter():
+                if elem.tag.endswith("}blip"):
+                    r_embed = elem.get(
+                        "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
+                    )
+                    if r_embed:
+                        ordered_items.append({"kind": "image", "rel_id": r_embed})
+            m = _FIG_CAPTION_RE.search(text)
+            if m:
+                ordered_items.append({
+                    "kind":        "caption",
+                    "fig_num":     m.group(1).strip(),
+                    "description": m.group(2).strip()[:200],
+                })
+
+        paired: List[Tuple[str, Dict]] = []
+        n = len(ordered_items)
+        for i, item in enumerate(ordered_items):
+            if item["kind"] != "image":
+                continue
+            rel_id = item["rel_id"]
+            best_cap = None
+            best_dist = float("inf")
+            for j in range(i + 1, min(i + 6, n)):
+                if ordered_items[j]["kind"] == "caption":
+                    dist = j - i
+                    if dist < best_dist:
+                        best_dist, best_cap = dist, ordered_items[j]
+                    break
+            if best_cap is None:
+                for j in range(i - 1, max(i - 4, -1), -1):
+                    if ordered_items[j]["kind"] == "caption":
+                        dist = i - j
+                        if dist < best_dist:
+                            best_dist, best_cap = dist, ordered_items[j]
+                        break
+            if best_cap is not None:
+                paired.append((rel_id, best_cap))
+
+        part_rels = doc.part.rels
+        for idx, (rel_id, cap) in enumerate(paired):
+            rel = part_rels.get(rel_id)
+            if rel is None or "image" not in rel.target_ref:
+                continue
+            try:
+                pil_img = Image.open(io.BytesIO(rel.target_part.blob)).convert("RGB")
+                if pil_img.width < _MIN_CONTENT_W or pil_img.height < _MIN_CONTENT_H:
+                    continue
+                images.append({
+                    "page":              1,
+                    "doc_page":          1,
+                    "index":             idx,
+                    "image":             pil_img,
+                    "width":             pil_img.width,
+                    "height":            pil_img.height,
+                    "_spatial_fig_num":  cap["fig_num"],
+                    "_spatial_fig_desc": cap["description"],
+                })
+            except Exception:
+                continue
+
+        return {"success": True, "images": images, "image_count": len(images)}
+    except Exception as e:
+        return {"success": False, "error": str(e), "images": [], "image_count": 0}
+
+
+def dispatch_extraction(file_bytes: bytes, ext: str) -> Dict:
+    if ext == ".pdf":
+        return extract_from_pdf(file_bytes)
+    elif ext in (".docx", ".doc"):
+        return extract_from_docx(file_bytes)
+    else:
+        return {"success": False, "error": f"Unsupported: {ext}", "images": [], "image_count": 0}
+
+
+# ============================================================
+# VLM PIPELINE — PROMPTS
+# ============================================================
+
+PROMPT_STAGE_AC = """
+IMPORTANT: Respond with ONLY raw JSON. No markdown. No code fences. Start with { end with }.
+Classify this engineering image into exactly one class. Return only minified JSON.
+
+CLASSES:
+1. CAD Drawing — 2D or 3D technical drawing (floor plans, sections, elevations, isometrics). Precise linework, white/light background, title block, dimension annotations. 3D CAD: wireframe/surface geometry, monochrome or minimal color.
+2. BIM Model — 3D BIM viewport (Revit, Navisworks). Discipline color-coded MEP geometry (pipes, ducts, trays) in 3D space. Building-scale assembly with shading/depth.
+3. Diagram — P&ID, process flow, single line, wiring, or control schematic. Symbols connected by lines/arrows. No 3D geometry.
+4. Equipment Image — Photo or render of a single identifiable device (AHU, pump, chiller, valve, tank, sprinkler, meter, etc.).
+5. Installation / Site Photograph — Real photo of a construction site, installed system, field inspection, or commissioning. Broader scene, not a single device.
+6. Other — Screenshot, document, chart, sketch, or anything not above.
+
+RULES:
+- 3D colored MEP in Revit/Navisworks → BIM Model (not CAD)
+- P&ID or wiring diagram → Diagram (not CAD)
+- Single device photo → Equipment Image; broader site scene → Installation / Site Photograph
+
+DIMENSION (only when image_class is "CAD Drawing"):
+- "2D CAD" — flat orthographic projections, no depth cues
+- "3D CAD" — isometric or perspective view showing depth, some shading
+- Leave "dimension" as "" and "dimension_confidence" as 0.0 for all non-CAD classes.
+
+Also pick exactly one discipline: Mechanical, Electrical, Plumbing, Piping / P&ID, HVAC, Fire Protection, Electronics / PCB, Unknown
+
+Extract:
+- components: equipment/devices/3D elements visible
+- connections: connection types (pipes, ducts, wires, elbows, flanges, etc.)
+- flow_path: primary flow direction if discernible
+- annotations: labels, tags, callouts visible
+- flow_indicators: flow direction symbols
+- legend_type: legend or key visible (or "none")
+
+Return ONLY this JSON object with no extra text:
+{"image_class":"","confidence":0.0,"second_class":"","second_confidence":0.0,"dimension":"","dimension_confidence":0.0,"reason":"","is_mep_related":true,"discipline":"HVAC","discipline_confidence":0.90,"observed_indicators":[],"discipline_reason":"","components":[],"connections":[],"flow_path":"","annotations":[],"flow_indicators":[],"legend_type":"none"}
+"""
+
+PROMPT_STAGE_DE = """
+You are an expert technical drawing knowledge graph extractor.
+Extract entities AND relations from this image in a single pass.
+
+Context from classification stage:
+{prev_context}
+
+ENTITIES: Read ALL text labels visible in the drawing. Every labeled element must become an entity.
+Each entity needs: "id" (short e.g. "C1"), "name" (exact label text), "type" (Equipment / Component / Control_Element / Safety_Feature / Structural_Element / Annotation / Zone / System / Junction / Symbol), "description"
+
+RELATIONS: Extract ONLY physically or functionally meaningful relations between the entities above.
+Base relations on what is VISIBLE — do not infer.
+Only create a relation if there is a visible physical connection or direct functional dependency.
+Prefer: attached_to, mounted_on, extends_from, covers, supports, part_of, actuated_by, folds_into
+Avoid generic "controls" unless clearly shown.
+Each relation needs: "source" (entity id), "target" (entity id), "relation", "label" (optional brief description)
+
+Return ONLY this JSON object with no extra text:
+{"entities":[{"id":"C1","name":"Control Panel","type":"Control_Element","description":"Panel for operating the system"}],"relations":[{"source":"C7","target":"C4","relation":"attached_to","label":"hinged to wall"}],"extraction_note":""}
+"""
+
+# ============================================================
+# CONSTANTS & HELPERS
+# ============================================================
+
+IMAGE_CLASSES = {
+    "CAD Drawing":                    {"route": "CAD_ROUTE", "icon": "📐"},
+    "BIM Model":                      {"route": "BIM_ROUTE", "icon": "🧱"},
+    "Diagram":                        {"route": "NON_CAD",   "icon": "🔀"},
+    "Equipment Image":                {"route": "NON_CAD",   "icon": "⚙️"},
+    "Installation / Site Photograph": {"route": "NON_CAD",   "icon": "📷"},
+    "Other":                          {"route": "NON_CAD",   "icon": "❓"},
+}
+VALID_DISCIPLINES = {
+    "Mechanical", "Electrical", "Plumbing", "Piping / P&ID",
+    "HVAC", "Fire Protection", "Electronics / PCB", "Unknown",
+}
+DISCIPLINE_CSS = {
+    "Mechanical": "disc-mechanical", "Electrical": "disc-electrical",
+    "HVAC": "disc-hvac", "Piping / P&ID": "disc-piping",
+    "Plumbing": "disc-plumbing", "Fire Protection": "disc-fire",
+    "Electronics / PCB": "disc-electronics",
+}
+CONFIDENCE_THRESHOLD = 0.70
+MAX_RETRIES = 3
+LOCAL_MODEL_NAME = "Qwen2.5-VL-7B-Instruct (4-bit NF4)"
+
+
+def pil_to_b64(pil_img: Image.Image) -> str:
+    buf = io.BytesIO()
+    pil_img.save(buf, format="JPEG", quality=90)
+    return base64.standard_b64encode(buf.getvalue()).decode()
+
+
+def _normalise_stage_output(raw_parsed: Any, stage: str) -> dict:
+    if isinstance(raw_parsed, dict):
+        return raw_parsed
+    if isinstance(raw_parsed, list):
+        if stage == "de":
+            if raw_parsed and isinstance(raw_parsed[0], dict):
+                if "source" in raw_parsed[0]:
+                    return {"entities": [], "relations": raw_parsed, "extraction_note": ""}
+                return {"entities": raw_parsed, "relations": [], "extraction_note": ""}
+        if stage == "ac":
+            for item in raw_parsed:
+                if isinstance(item, dict):
+                    return item
+        for item in raw_parsed:
+            if isinstance(item, dict):
+                return item
+    return {}
+
+
+# def safe_parse_json(text: str) -> Any:
+#     text = text.strip()
+#     text = re.sub(r'^```(?:json)?\s*', '', text, flags=re.IGNORECASE)
+#     text = re.sub(r'\s*```$', '', text)
+#     text = text.strip()
+
+def safe_parse_json(text: str) -> Any:
+    text = text.strip()
+    # Handle ```json ... ``` and ``` ... ``` fences more aggressively
+    text = re.sub(r'^```(?:json)?\s*\n?', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'\n?```\s*$', '', text)
+    text = text.strip()
+    # rest unchanged...
+
+    obj_match = re.search(r'\{.*\}', text, re.DOTALL)
+    arr_match = re.search(r'\[.*\]', text, re.DOTALL)
+
+    if obj_match and arr_match:
+        if obj_match.start() <= arr_match.start():
+            return _json.loads(obj_match.group())
+        else:
+            return _json.loads(arr_match.group())
+    elif obj_match:
+        return _json.loads(obj_match.group())
+    elif arr_match:
+        return _json.loads(arr_match.group())
+    else:
+        return _json.loads(text)
+
+
+def build_context_string(stage_ac: dict) -> str:
+    if not stage_ac:
+        return ""
+    dim_info = f", dimension={stage_ac.get('dimension')}" if stage_ac.get("dimension") else ""
+    return (
+        f"class={stage_ac.get('image_class')}, conf={stage_ac.get('confidence')}"
+        f"{dim_info}, mep={stage_ac.get('is_mep_related')}, "
+        f"discipline={stage_ac.get('discipline')}, "
+        f"components={stage_ac.get('components')}, flow_path={stage_ac.get('flow_path')}"
+    )
+
+
+def conf_css(v: float) -> str:
+    return "conf-high" if v >= CONFIDENCE_THRESHOLD else ("conf-mid" if v >= 0.50 else "conf-low")
+
+
+def conf_label_text(v: float) -> str:
+    if v >= 0.85:   return "HIGH"
+    elif v >= 0.70: return "MED"
+    elif v >= 0.50: return "LOW"
+    return "VERY LOW"
+
+
+def render_conf_bar(label: str, value: float):
+    pct = int(value * 100)
+    st.markdown(f"""
+    <div class="conf-wrap">
+      <div class="conf-label"><span>{label}</span><strong>{pct}% — {conf_label_text(value)}</strong></div>
+      <div class="conf-bar-bg"><div class="conf-bar-fill {conf_css(value)}" style="width:{pct}%"></div></div>
+    </div>""", unsafe_allow_html=True)
+
+
+def fmt_seconds(s: float) -> str:
+    if s < 60:
+        return f"{s:.1f}s"
+    return f"{int(s // 60)}m {s % 60:.1f}s"
+
+
+class _HaltPipeline(Exception):
+    pass
+
+
+# ============================================================
+# TIMING DISPLAY HELPER
+# ============================================================
+
+def render_timing_panel(timings: Dict[str, float], fig_num: str):
+    total = sum(timings.values())
+    max_t = max(timings.values()) if timings else 1.0
+
+    labels_map = {
+        "stage_ac": "Stage AC (classify + discipline)",
+        "stage_de": "Stage DE (entities + relations)",
+        "cache":    "Cache write",
+    }
+    rows_html = ""
+    for key, label in labels_map.items():
+        t = timings.get(key, 0.0)
+        pct = (t / max_t * 100) if max_t > 0 else 0
+        rows_html += f"""
+        <div class="timing-row">
+          <div class="timing-label">{label}</div>
+          <div class="timing-bar-bg"><div class="timing-bar-fill" style="width:{pct:.0f}%"></div></div>
+          <div class="timing-val">{fmt_seconds(t)}</div>
+        </div>"""
+
+    st.markdown(f"""
+    <div class="timing-panel">
+      <div class="timing-panel-title">⏱ Inference timing — Fig {fig_num}</div>
+      {rows_html}
+      <div class="timing-total">
+        <div class="timing-total-label">Total wall time</div>
+        <div class="timing-total-val">{fmt_seconds(total)}</div>
+      </div>
+    </div>""", unsafe_allow_html=True)
+
+
+# ============================================================
+# CORE VLM INFERENCE — two standard generate() calls per batch
+# ============================================================
+
+def _run_generate_batch(
+    pil_images: List[Image.Image],
+    prompt_template: str,
+    context_strings: List[str],
+    max_new_tokens: int,
+    stage: str,
+) -> List[Tuple[dict, str]]:
+    """
+    Build processor inputs for a batch, run model.generate(), decode outputs.
+    Images are included in every call — this is the correct, stable approach
+    for Qwen2.5-VL which uses dynamic visual token counts via MRoPE.
+    """
+    messages_list = [
+        [{
+            "role": "user",
+            "content": [
+                {"type": "image", "image": img},
+                {"type": "text",  "text": prompt_template.replace("{prev_context}", ctx)},
+            ],
+        }]
+        for img, ctx in zip(pil_images, context_strings)
+    ]
+
+    text_inputs = [
+        _PROCESSOR.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        for msgs in messages_list
+    ]
+
+    all_image_inputs = []
+    for msgs in messages_list:
+        imgs, _ = process_vision_info(msgs)
+        all_image_inputs.extend(imgs or [])
+
+    enc = _PROCESSOR(
+        text=text_inputs,
+        images=all_image_inputs if all_image_inputs else None,
+        padding=True,
+        return_tensors="pt",
+    )
+    cuda_enc = {
+        k: (v.to("cuda", non_blocking=True) if isinstance(v, torch.Tensor) else v)
+        for k, v in enc.items()
+    }
+
+    try:
+        with torch.inference_mode():
+            gen_ids = _MODEL.generate(
+                **cuda_enc,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+            )
+    except torch.cuda.OutOfMemoryError as oom:
+        torch.cuda.empty_cache()
+        raise RuntimeError(
+            f"CUDA OOM during Stage {stage.upper()} generation: {oom}. "
+            "Try reducing BATCH_SIZE or MAX_IMAGE_PX."
+        ) from oom
+    finally:
+        torch.cuda.empty_cache()
+
+    # Trim prompt tokens from output
+    trimmed = [
+        out_ids[len(in_ids):]
+        for in_ids, out_ids in zip(cuda_enc["input_ids"], gen_ids)
+    ]
+    raws = _PROCESSOR.batch_decode(
+        trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
+    )
+
+    results = []
+    for raw in raws:
+        try:
+            parsed = safe_parse_json(raw)
+            results.append((_normalise_stage_output(parsed, stage), raw))
+        except _json.JSONDecodeError:
+            results.append(({}, raw))
+    return results
+
+
+def call_vlm_batch(
+    pil_images: List[Image.Image],
+    max_new_tokens_ac: int = 600,
+    max_new_tokens_de: int = 1200,
+) -> Tuple[
+    List[Tuple[dict, str]],   # AC results
+    List[Tuple[dict, str]],   # DE results
+    Dict[str, float],         # timings: stage_ac, stage_de
+]:
+    """
+    Run Stage AC then Stage DE for a batch of images.
+
+    Each stage calls model.generate() independently with images included.
+    This is the correct approach for Qwen2.5-VL: the model uses dynamic
+    image token counts via MRoPE and process_vision_info, and does not
+    support splitting image prefill from text generation via past_key_values.
+    """
+    batch_size = len(pil_images)
+    timings: Dict[str, float] = {}
+
+    # ── Stage AC ──────────────────────────────────────────────────────────
+    t_ac = time.perf_counter()
+    ac_results: List[Tuple[dict, str]] = [({}, "")] * batch_size
+    last_ac_errors = [None] * batch_size
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        # Collect indices still needing a result
+        pending = [i for i in range(batch_size) if not ac_results[i][0]]
+        if not pending:
+            break
+
+        batch_imgs = [pil_images[i] for i in pending]
+        contexts   = [""] * len(pending)
+
+        decoded = _run_generate_batch(
+            batch_imgs, PROMPT_STAGE_AC, contexts, max_new_tokens_ac, "ac"
+        )
+
+        for slot, (result_dict, raw) in zip(pending, decoded):
+            if result_dict:
+                ac_results[slot] = (result_dict, raw)
+            else:
+                last_ac_errors[slot] = (
+                    f"AC JSON parse failed (attempt {attempt}): {raw[:120]}"
+                )
+
+    for i, err in enumerate(last_ac_errors):
+        if not ac_results[i][0]:
+            raise RuntimeError(
+                err or f"AC stage failed for image {i} after {MAX_RETRIES} retries"
+            )
+
+    timings["stage_ac"] = time.perf_counter() - t_ac
+
+    # ── Stage DE ──────────────────────────────────────────────────────────
+    de_contexts = [build_context_string(ac_results[i][0]) for i in range(batch_size)]
+
+    t_de = time.perf_counter()
+    de_results: List[Tuple[dict, str]] = [({}, "")] * batch_size
+    last_de_errors = [None] * batch_size
+    # Track retry prompts per slot
+    de_prompts = [PROMPT_STAGE_DE] * batch_size
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        pending = [i for i in range(batch_size) if not de_results[i][0]]
+        if not pending:
+            break
+
+        batch_imgs  = [pil_images[i]  for i in pending]
+        contexts    = [de_contexts[i] for i in pending]
+        prompts     = [de_prompts[i]  for i in pending]
+
+        # Use per-slot prompts (may include retry nudge)
+        messages_list = [
+            [{
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": img},
+                    {"type": "text",  "text": p.replace("{prev_context}", ctx)},
+                ],
+            }]
+            for img, ctx, p in zip(batch_imgs, contexts, prompts)
+        ]
+        text_inputs = [
+            _PROCESSOR.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+            for msgs in messages_list
+        ]
+        all_image_inputs = []
+        for msgs in messages_list:
+            imgs_vis, _ = process_vision_info(msgs)
+            all_image_inputs.extend(imgs_vis or [])
+
+        enc = _PROCESSOR(
+            text=text_inputs,
+            images=all_image_inputs if all_image_inputs else None,
+            padding=True,
+            return_tensors="pt",
+        )
+        cuda_enc = {
+            k: (v.to("cuda", non_blocking=True) if isinstance(v, torch.Tensor) else v)
+            for k, v in enc.items()
+        }
+
+        try:
+            with torch.inference_mode():
+                gen_ids = _MODEL.generate(
+                    **cuda_enc,
+                    max_new_tokens=max_new_tokens_de,
+                    do_sample=False,
+                    temperature=None,
+                    top_p=None,
+                )
+        except torch.cuda.OutOfMemoryError as oom:
+            torch.cuda.empty_cache()
+            raise RuntimeError(
+                f"CUDA OOM during Stage DE generation: {oom}."
+            ) from oom
+        finally:
+            torch.cuda.empty_cache()
+
+        trimmed = [
+            out_ids[len(in_ids):]
+            for in_ids, out_ids in zip(cuda_enc["input_ids"], gen_ids)
+        ]
+        raws = _PROCESSOR.batch_decode(
+            trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
+        )
+
+        for slot, raw in zip(pending, raws):
+            try:
+                parsed = safe_parse_json(raw)
+                result_dict = _normalise_stage_output(parsed, "de")
+                if result_dict:
+                    de_results[slot] = (result_dict, raw)
+                else:
+                    raise ValueError("empty dict after normalise")
+            except Exception:
+                last_de_errors[slot] = (
+                    f"DE JSON parse failed (attempt {attempt}): {raw[:120]}"
+                )
+                # Add JSON nudge for next retry
+                de_prompts[slot] = (
+                    PROMPT_STAGE_DE
+                    + "\n\nCRITICAL: Your previous response was not valid JSON. "
+                    "Return ONLY the raw JSON object — no markdown fences, no explanation. "
+                    "Start with '{' and end with '}'."
+                )
+
+    for i, err in enumerate(last_de_errors):
+        if not de_results[i][0]:
+            raise RuntimeError(
+                err or f"DE stage failed for image {i} after {MAX_RETRIES} retries"
+            )
+
+    timings["stage_de"] = time.perf_counter() - t_de
+
+    return ac_results, de_results, timings
+
+
+# ============================================================
+# CACHED RESULT RENDERER
+# ============================================================
+
+def render_cached_result(cached: Dict, container=None) -> None:
+    ctx = container or st
+
+    fig_num  = cached.get("fig_num", "?")
+    fig_desc = cached.get("fig_desc", "")
+    ts       = cached.get("ts", "")
+    model_id = cached.get("model_id", "")
+
+    ctx.markdown(
+        f'<div class="vlm-fig-header">Fig {fig_num}'
+        f'<span>{fig_desc[:80] if fig_desc else "no caption"}</span>'
+        f'<span style="margin-left:auto;color:#333;font-size:9px;">'
+        f'cached · {ts[:16]} · {model_id}</span></div>',
+        unsafe_allow_html=True)
+
+    img_b64 = cached.get("img_b64", "")
+    col_img, col_pipe = ctx.columns([1, 2], gap="medium")
+
+    with col_img:
+        if img_b64:
+            try:
+                pil_img = Image.open(io.BytesIO(base64.b64decode(img_b64)))
+                ctx.image(pil_img, use_container_width=True, caption=f"Fig {fig_num}")
+            except Exception:
+                ctx.markdown(
+                    '<div style="color:#333;font-size:11px;font-family:IBM Plex Mono,monospace;">'
+                    'image unavailable</div>', unsafe_allow_html=True)
+        else:
+            ctx.markdown(
+                '<div style="color:#333;font-size:11px;font-family:IBM Plex Mono,monospace;">'
+                'no image stored</div>', unsafe_allow_html=True)
+
+    with col_pipe:
+        l_ac = cached.get("stage_ac") or {}
+        l_de = cached.get("stage_de") or {}
+
+        if not isinstance(l_ac, dict): l_ac = {}
+        if not isinstance(l_de, dict): l_de = {}
+
+        image_class = l_ac.get("image_class", "Other")
+        if image_class not in IMAGE_CLASSES:
+            image_class = "Other"
+        route     = IMAGE_CLASSES[image_class]["route"]
+        icon      = IMAGE_CLASSES[image_class]["icon"]
+        l_ac_conf = float(l_ac.get("confidence") or 0.0)
+        banner_cls = (
+            "is-cad"    if route == "CAD_ROUTE" else
+            "is-bim"    if route == "BIM_ROUTE" else
+            "uncertain" if l_ac_conf < 0.45 else "not-cad"
+        )
+        ctx.markdown(f"""
+        <div class="verdict-banner {banner_cls}">
+          <div class="verdict-icon">{icon}</div>
+          <div>
+            <div class="verdict-label">IMAGE CLASS</div>
+            <div class="verdict-value">{image_class}</div>
+            <div class="verdict-reason">{str(l_ac.get('reason',''))[:100]}</div>
+          </div>
+        </div>""", unsafe_allow_html=True)
+        render_conf_bar("Classification", l_ac_conf)
+
+        dimension = l_ac.get("dimension", "")
+        if route == "CAD_ROUTE" and dimension:
+            if "2D" in str(dimension):
+                ctx.markdown(f'<div class="dim-badge dim-2d">▭ {dimension}</div>', unsafe_allow_html=True)
+            elif "3D" in str(dimension):
+                ctx.markdown(f'<div class="dim-badge dim-3d">⬡ {dimension}</div>', unsafe_allow_html=True)
+            else:
+                ctx.markdown('<div class="dim-badge dim-uncertain">? Uncertain</div>', unsafe_allow_html=True)
+            render_conf_bar("Dimension", float(l_ac.get("dimension_confidence") or 0.0))
+        elif route == "BIM_ROUTE":
+            ctx.markdown('<div class="dim-badge dim-3d">⬡ 3D (BIM)</div>', unsafe_allow_html=True)
+
+        discipline = l_ac.get("discipline", "Unknown")
+        disc_conf  = float(l_ac.get("discipline_confidence") or 0.0)
+        if discipline not in VALID_DISCIPLINES:
+            discipline = "Unknown"
+        disc_css  = DISCIPLINE_CSS.get(discipline, "disc-uncertain")
+        disc_disp = discipline if disc_conf >= CONFIDENCE_THRESHOLD else "Uncertain"
+        ctx.markdown(f'<div class="disc-badge {disc_css}">◈ {disc_disp}</div>', unsafe_allow_html=True)
+        render_conf_bar("Discipline", disc_conf)
+
+        components = l_ac.get("components") or []
+        if not isinstance(components, list): components = []
+        if components:
+            tags = "".join(
+                f'<span class="feature-tag">{c}</span>'
+                for c in components[:8] if isinstance(c, str)
+            )
+            ctx.markdown(f'<div style="margin-bottom:8px;">{tags}</div>', unsafe_allow_html=True)
+
+        flow_path = l_ac.get("flow_path", "")
+        if flow_path:
+            ctx.markdown(
+                f'<div style="font-family:IBM Plex Mono,monospace;font-size:10px;color:#666;'
+                f'background:rgba(200,255,0,0.04);border:1px solid rgba(200,255,0,0.1);'
+                f'border-radius:3px;padding:5px 10px;margin-bottom:8px;">↳ {flow_path}</div>',
+                unsafe_allow_html=True)
+
+        entities = l_de.get("entities") or []
+        if not isinstance(entities, list): entities = []
+        entities = [e for e in entities if isinstance(e, dict)]
+
+        if entities:
+            ctx.markdown(
+                '<div style="font-family:IBM Plex Mono,monospace;font-size:9px;color:#444;'
+                'letter-spacing:0.1em;text-transform:uppercase;margin-bottom:4px;">Entities</div>',
+                unsafe_allow_html=True)
+            for ent in entities[:8]:
+                ctx.markdown(f"""
+                <div class="er-entity-row">
+                  <span class="er-entity-name">{ent.get('id','?')} · {ent.get('name','?')}</span>
+                  <span class="er-entity-type">{ent.get('type','?')}</span>
+                  <span class="er-entity-desc">{str(ent.get('description',''))[:60]}</span>
+                </div>""", unsafe_allow_html=True)
+            if len(entities) > 8:
+                ctx.markdown(
+                    f'<div style="font-size:10px;color:#444;font-family:IBM Plex Mono,monospace;">'
+                    f'… +{len(entities)-8} more</div>', unsafe_allow_html=True)
+
+        relations = l_de.get("relations") or []
+        if not isinstance(relations, list): relations = []
+        relations = [r for r in relations if isinstance(r, dict)]
+
+        if relations:
+            ctx.markdown(
+                '<div style="font-family:IBM Plex Mono,monospace;font-size:9px;color:#444;'
+                'letter-spacing:0.1em;text-transform:uppercase;margin:8px 0 4px;">Relations</div>',
+                unsafe_allow_html=True)
+            for rel in relations[:5]:
+                label_html = (
+                    f'<span class="er-arrow">{rel.get("label","")}</span>'
+                    if rel.get("label") else ""
+                )
+                ctx.markdown(f"""
+                <div class="er-relation-row">
+                  <span class="er-node">{rel.get('source','?')}</span>
+                  <span style="color:#444;font-size:9px;">──</span>
+                  <span class="er-arrow">{rel.get('relation','?')}</span>
+                  <span style="color:#444;font-size:9px;">──▶</span>
+                  <span class="er-node">{rel.get('target','?')}</span>
+                  {label_html}
+                </div>""", unsafe_allow_html=True)
+
+        ctx.markdown(f"""
+        <div class="summary-grid" style="grid-template-columns:repeat(5,1fr);gap:6px;margin-top:10px;">
+          <div class="summary-cell"><div class="summary-cell-label">Type</div>
+            <div class="summary-cell-value" style="font-size:10px;">{icon} {image_class[:8]}</div></div>
+          <div class="summary-cell"><div class="summary-cell-label">Dim</div>
+            <div class="summary-cell-value" style="font-size:10px;">{dimension or 'N/A'}</div></div>
+          <div class="summary-cell"><div class="summary-cell-label">Discipline</div>
+            <div class="summary-cell-value" style="font-size:10px;">{disc_disp}</div></div>
+          <div class="summary-cell"><div class="summary-cell-label">Entities</div>
+            <div class="summary-cell-value">{len(entities)}</div></div>
+          <div class="summary-cell"><div class="summary-cell-label">Relations</div>
+            <div class="summary-cell-value">{len(relations)}</div></div>
+        </div>""", unsafe_allow_html=True)
+
+        with ctx.expander(f"Full JSON — Fig {fig_num}"):
+            ctx.json({k: v for k, v in cached.items() if k not in ("img_b64", "image")})
+
+    ctx.markdown(
+        '<div style="height:1px;background:#1a1a1a;margin:16px 0;"></div>',
+        unsafe_allow_html=True)
+
+
+# ============================================================
+# LIVE BATCH VLM RUNNER
+# ============================================================
+
+def run_vlm_batch(batch_img_infos: List[Dict], dh: str, doc_name: str,
+                  progress_bar, global_idx: int, total_pending: int) -> List[Dict]:
+    batch_size = len(batch_img_infos)
+    batch_num  = (global_idx // BATCH_SIZE) + 1
+
+    t_resize_start = time.perf_counter()
+    resized_images = [resize_for_vlm(info["image"]) for info in batch_img_infos]
+    t_resize = time.perf_counter() - t_resize_start
+
+    fig_nums = [
+        info.get("_spatial_fig_num", str(global_idx + i + 1))
+        for i, info in enumerate(batch_img_infos)
+    ]
+
+    st.markdown(
+        f'<div class="batch-header">'
+        f'<span class="batch-num">BATCH {batch_num}</span>'
+        f'<span>Figs: {", ".join(fig_nums)}</span>'
+        f'<span style="margin-left:auto;color:#3a5000;">'
+        f'{batch_size} image{"s" if batch_size > 1 else ""} · resized in {fmt_seconds(t_resize)}'
+        f'</span>'
+        f'</div>',
+        unsafe_allow_html=True)
+
+    progress_bar.progress(
+        global_idx / total_pending,
+        text=(
+            f"Batch {batch_num} — Stage AC + Stage DE · "
+            f"Figs {', '.join(fig_nums)} ({global_idx+1}–{global_idx+batch_size}/{total_pending})…"
+        )
+    )
+
+    try:
+        ac_results_raw, de_results_raw, batch_timings = call_vlm_batch(
+            resized_images,
+            max_new_tokens_ac=1000,
+            max_new_tokens_de=1800,
+        )
+    except RuntimeError as e:
+        raise _HaltPipeline(str(e))
+
+    all_results = []
+    for i, img_info in enumerate(batch_img_infos):
+        fig_num  = fig_nums[i]
+        fig_desc = img_info.get("_spatial_fig_desc", "")
+        l_ac     = ac_results_raw[i][0] if isinstance(ac_results_raw[i][0], dict) else {}
+        l_de_raw = de_results_raw[i][0] if isinstance(de_results_raw[i][0], dict) else {}
+
+        entities_raw = l_de_raw.get("entities") or []
+        if not isinstance(entities_raw, list): entities_raw = []
+        entities = [e for e in entities_raw if isinstance(e, dict)]
+        valid_ids = {e.get("id") for e in entities}
+
+        relations_raw = l_de_raw.get("relations") or []
+        if not isinstance(relations_raw, list): relations_raw = []
+        relations = [
+            r for r in relations_raw
+            if isinstance(r, dict)
+            and r.get("source") in valid_ids
+            and r.get("target") in valid_ids
+        ]
+        l_de = {
+            "entities":        entities,
+            "relations":       relations,
+            "extraction_note": l_de_raw.get("extraction_note", ""),
+        }
+
+        result: Dict = {
+            "fig_num":  fig_num,
+            "fig_desc": fig_desc,
+            "page":     img_info.get("page"),
+            "width":    img_info.get("width"),
+            "height":   img_info.get("height"),
+            "stage_ac": l_ac,
+            "stage_de": l_de,
+        }
+
+        image_class = l_ac.get("image_class", "Other")
+        if image_class not in IMAGE_CLASSES:
+            image_class = "Other"
+        route     = IMAGE_CLASSES[image_class]["route"]
+        icon      = IMAGE_CLASSES[image_class]["icon"]
+        l_ac_conf = float(l_ac.get("confidence") or 0.0)
+        dimension = l_ac.get("dimension", "")
+        dim_conf  = float(l_ac.get("dimension_confidence") or 0.0)
+        discipline = l_ac.get("discipline", "Unknown")
+        disc_conf  = float(l_ac.get("discipline_confidence") or 0.0)
+        if discipline not in VALID_DISCIPLINES:
+            discipline = "Unknown"
+        disc_css  = DISCIPLINE_CSS.get(discipline, "disc-uncertain")
+        disc_disp = discipline if disc_conf >= CONFIDENCE_THRESHOLD else "Uncertain"
+
+        banner_cls = (
+            "is-cad"    if route == "CAD_ROUTE" else
+            "is-bim"    if route == "BIM_ROUTE" else
+            "uncertain" if l_ac_conf < 0.45 else "not-cad"
+        )
+
+        st.markdown(
+            f'<div class="vlm-fig-header">Fig {fig_num}'
+            f'<span>{fig_desc[:80] if fig_desc else "no caption"}</span></div>',
+            unsafe_allow_html=True)
+
+        col_img, col_pipe = st.columns([1, 2], gap="medium")
+
+        with col_img:
+            st.image(img_info["image"], use_container_width=True, caption=f"Fig {fig_num}")
+
+        with col_pipe:
+            st.markdown(
+                '<div class="stage-pill">STAGE AC · Classify + Discipline</div>',
+                unsafe_allow_html=True)
+
+            st.markdown(f"""
+            <div class="verdict-banner {banner_cls}">
+              <div class="verdict-icon">{icon}</div>
+              <div>
+                <div class="verdict-label">IMAGE CLASS</div>
+                <div class="verdict-value">{image_class}</div>
+                <div class="verdict-reason">{str(l_ac.get('reason',''))[:100]}</div>
+              </div>
+            </div>""", unsafe_allow_html=True)
+            render_conf_bar("Classification", l_ac_conf)
+
+            display_cls = "N/A"
+            if route == "CAD_ROUTE" and dimension:
+                if "2D" in str(dimension):
+                    display_cls = dimension
+                    st.markdown(f'<div class="dim-badge dim-2d">▭ {display_cls}</div>', unsafe_allow_html=True)
+                elif "3D" in str(dimension):
+                    display_cls = dimension
+                    st.markdown(f'<div class="dim-badge dim-3d">⬡ {display_cls}</div>', unsafe_allow_html=True)
+                else:
+                    display_cls = "Uncertain"
+                    st.markdown(f'<div class="dim-badge dim-uncertain">? {display_cls}</div>', unsafe_allow_html=True)
+                render_conf_bar("Dimension", dim_conf)
+            elif route == "BIM_ROUTE":
+                display_cls = "3D (Auto)"
+                st.markdown('<div class="dim-badge dim-3d">⬡ 3D (BIM)</div>', unsafe_allow_html=True)
+
+            st.markdown(f'<div class="disc-badge {disc_css}">◈ {disc_disp}</div>', unsafe_allow_html=True)
+            render_conf_bar("Discipline", disc_conf)
+
+            components = l_ac.get("components") or []
+            if not isinstance(components, list): components = []
+            if components:
+                st.markdown(
+                    "".join(
+                        f'<span class="feature-tag">{c}</span>'
+                        for c in components[:8] if isinstance(c, str)
+                    ),
+                    unsafe_allow_html=True)
+
+            flow_path = l_ac.get("flow_path", "")
+            if flow_path:
+                st.markdown(
+                    f'<div style="font-family:IBM Plex Mono,monospace;font-size:10px;color:#666;'
+                    f'background:rgba(200,255,0,0.04);border:1px solid rgba(200,255,0,0.1);'
+                    f'border-radius:3px;padding:5px 10px;margin-bottom:8px;">↳ {flow_path}</div>',
+                    unsafe_allow_html=True)
+
+            st.markdown(
+                '<div class="stage-pill">STAGE DE · Entities + Relations</div>',
+                unsafe_allow_html=True)
+
+            if entities:
+                for ent in entities[:6]:
+                    st.markdown(f"""
+                    <div class="er-entity-row">
+                      <span class="er-entity-name">{ent.get('id','?')} · {ent.get('name','?')}</span>
+                      <span class="er-entity-type">{ent.get('type','?')}</span>
+                      <span class="er-entity-desc">{str(ent.get('description',''))[:60]}</span>
+                    </div>""", unsafe_allow_html=True)
+                if len(entities) > 6:
+                    st.markdown(
+                        f'<div style="font-size:10px;color:#444;font-family:IBM Plex Mono,monospace;">'
+                        f'… +{len(entities)-6} more entities</div>',
+                        unsafe_allow_html=True)
+            else:
+                st.markdown(
+                    '<span style="font-size:10px;color:#444;font-style:italic;">'
+                    'No entities extracted.</span>',
+                    unsafe_allow_html=True)
+
+            if relations:
+                for rel in relations[:5]:
+                    label_html = (
+                        f'<span class="er-arrow">{rel.get("label","")}</span>'
+                        if rel.get("label") else ""
+                    )
+                    st.markdown(f"""
+                    <div class="er-relation-row">
+                      <span class="er-node">{rel.get('source','?')}</span>
+                      <span style="color:#444;font-size:9px;">──</span>
+                      <span class="er-arrow">{rel.get('relation','?')}</span>
+                      <span style="color:#444;font-size:9px;">──▶</span>
+                      <span class="er-node">{rel.get('target','?')}</span>
+                      {label_html}
+                    </div>""", unsafe_allow_html=True)
+
+            st.markdown(f"""
+            <div class="summary-grid" style="grid-template-columns:repeat(5,1fr);gap:6px;margin-top:10px;">
+              <div class="summary-cell"><div class="summary-cell-label">Type</div>
+                <div class="summary-cell-value" style="font-size:10px;">{icon} {image_class[:8]}</div></div>
+              <div class="summary-cell"><div class="summary-cell-label">Dim</div>
+                <div class="summary-cell-value" style="font-size:10px;">{display_cls}</div></div>
+              <div class="summary-cell"><div class="summary-cell-label">Discipline</div>
+                <div class="summary-cell-value" style="font-size:10px;">{disc_disp}</div></div>
+              <div class="summary-cell"><div class="summary-cell-label">Entities</div>
+                <div class="summary-cell-value">{len(entities)}</div></div>
+              <div class="summary-cell"><div class="summary-cell-label">Relations</div>
+                <div class="summary-cell-value">{len(relations)}</div></div>
+            </div>""", unsafe_allow_html=True)
+
+            with st.expander(f"Full JSON — Fig {fig_num}"):
+                st.json({k: v for k, v in result.items() if k not in ("image",)})
+
+        # Cache write + timing
+        t_cache_start = time.perf_counter()
+        b64_for_cache = pil_to_b64(img_info["image"])
+        cache_save(dh, doc_name, result, b64_for_cache, LOCAL_MODEL_NAME)
+        t_cache = time.perf_counter() - t_cache_start
+
+        render_timing_panel(
+            {
+                "stage_ac": batch_timings.get("stage_ac", 0.0) / batch_size,
+                "stage_de": batch_timings.get("stage_de", 0.0) / batch_size,
+                "cache":    t_cache,
+            },
+            fig_num,
+        )
+
+        st.markdown(
+            '<div style="height:1px;background:#1a1a1a;margin:20px 0;"></div>',
+            unsafe_allow_html=True)
+
+        all_results.append(result)
+
+    return all_results
+
+
+# ============================================================
+# SIDEBAR
+# ============================================================
+
+with st.sidebar:
+    st.markdown(
+        '<div style="font-family:IBM Plex Mono,monospace;font-size:18px;font-weight:600;'
+        'color:#c8ff00;letter-spacing:-0.02em;padding:8px 0 4px;">fig_inspector</div>'
+        '<div style="font-size:11px;color:#444;font-family:IBM Plex Mono,monospace;margin-bottom:20px;">'
+        f'v7.1 · GPU ONLY · 4-bit NF4 · batch={BATCH_SIZE}</div>',
+        unsafe_allow_html=True)
+
+    mem_alloc = torch.cuda.memory_allocated(0) / 1e6
+    mem_res   = torch.cuda.memory_reserved(0)  / 1e6
+    mem_total = torch.cuda.get_device_properties(0).total_memory / 1e6
+    st.markdown(
+        f'<div style="font-family:IBM Plex Mono,monospace;font-size:10px;'
+        f'background:#0a1a00;border:1px solid #1a3000;border-radius:3px;'
+        f'padding:10px 12px;margin-bottom:16px;">'
+        f'<div style="color:#c8ff00;font-weight:700;margin-bottom:6px;">● GPU ACTIVE</div>'
+        f'<div style="color:#555;">name: <span style="color:#888">'
+        f'{torch.cuda.get_device_name(0)}</span></div>'
+        f'<div style="color:#555;">total: <span style="color:#888">{mem_total:.0f} MB</span></div>'
+        f'<div style="color:#555;">alloc: <span style="color:#888">{mem_alloc:.0f} MB</span></div>'
+        f'<div style="color:#555;">reserved: <span style="color:#888">{mem_res:.0f} MB</span></div>'
+        f'<div style="color:#555;">dtype: <span style="color:#888">bfloat16 compute</span></div>'
+        f'<div style="color:#555;">quant: <span style="color:#a78bfa">4-bit NF4</span></div>'
+        f'<div style="color:#555;">batch: <span style="color:#c8ff00">{BATCH_SIZE} images</span></div>'
+        f'<div style="color:#555;">max img: <span style="color:#888">{MAX_IMAGE_PX}px</span></div>'
+        f'</div>',
+        unsafe_allow_html=True)
+
+    uploaded = st.file_uploader(
+        "Drop a document", type=["pdf", "docx", "doc"], label_visibility="collapsed")
+
+    st.markdown("---")
+    st.markdown(
+        '<div style="font-size:10px;color:#444;letter-spacing:0.1em;text-transform:uppercase;'
+        'margin-bottom:10px;font-family:IBM Plex Mono,monospace;">Display Options</div>',
+        unsafe_allow_html=True)
+    cols_per_row          = st.selectbox("Grid columns", [2, 3, 4, 5], index=1)
+    show_raw_meta         = st.checkbox("Show raw metadata", value=False)
+    group_by_page_sidebar = st.checkbox("Group by page", value=True)
+
+    st.markdown("---")
+    st.markdown(
+        '<div style="font-size:10px;color:#444;letter-spacing:0.1em;text-transform:uppercase;'
+        'margin-bottom:10px;font-family:IBM Plex Mono,monospace;">VLM Pipeline</div>',
+        unsafe_allow_html=True)
+    enable_vlm = st.checkbox("Enable VLM analysis", value=False)
+
+    if enable_vlm and not QWEN_VL_UTILS_AVAILABLE:
+        st.error("qwen_vl_utils missing!\npip install qwen-vl-utils")
+
+    st.markdown("---")
+    st.markdown(
+        f'<div style="font-size:10px;color:#333;font-family:IBM Plex Mono,monospace;line-height:1.6;">'
+        f'PIL: <span style="color:#555">{"yes" if PIL_AVAILABLE else "no"}</span><br>'
+        f'DOCX: <span style="color:#555">{"yes" if DOCX_AVAILABLE else "no"}</span><br>'
+        f'qwen_vl_utils: <span style="color:#555">{"yes" if QWEN_VL_UTILS_AVAILABLE else "NO"}</span><br>'
+        f'CUDA: <span style="color:#c8ff00">{torch.cuda.get_device_name(0)}</span><br>'
+        f'Quant: <span style="color:#a78bfa">4-bit NF4</span><br>'
+        f'Stages: <span style="color:#888">AC + DE</span><br>'
+        f'Cache DB: <span style="color:#555">{DB_PATH.name}</span></div>',
+        unsafe_allow_html=True)
+
+
+# ============================================================
+# FIGURE CARD RENDERER
+# ============================================================
+
+def render_figure_card(img_info: Dict, show_raw: bool, is_cached: bool = False) -> None:
+    pil_img  = img_info.get("image")
+    page_num = img_info.get("page", "?")
+    width    = img_info.get("width", 0)
+    height   = img_info.get("height", 0)
+    fig_num  = img_info.get("_spatial_fig_num", "")
+    fig_desc = img_info.get("_spatial_fig_desc", "")
+
+    badge_html = (
+        '<span class="cached-badge">✓ cached</span>' if is_cached
+        else '<span class="new-badge">new</span>'
+    )
+    st.markdown(f"""
+    <div style="background:#1a1a1a;border:1px solid #222;
+    border-top:2px solid {'#c8ff00' if is_cached else '#333'};
+    border-radius:3px;padding:7px 12px;margin-bottom:6px;
+    display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span style="font-family:IBM Plex Mono,monospace;font-size:9px;color:#c8ff00;">● Fig {fig_num}</span>
+        <span style="font-family:IBM Plex Mono,monospace;font-size:10px;color:#444;">{width}×{height}px</span>
+        {badge_html}
+        <span style="margin-left:auto;font-family:IBM Plex Mono,monospace;font-size:10px;color:#333;">p.{page_num}</span>
+    </div>""", unsafe_allow_html=True)
+
+    if pil_img is not None:
+        st.image(pil_img, use_container_width=True)
+    else:
+        st.markdown(
+            '<div style="background:#0a0a0a;height:80px;display:flex;align-items:center;'
+            'justify-content:center;color:#333;font-family:IBM Plex Mono,monospace;font-size:11px;">'
+            'image unavailable</div>', unsafe_allow_html=True)
+
+    st.markdown(
+        f'<div style="background:#0d0d0d;border:1px solid #1a2600;border-top:none;'
+        f'border-radius:0 0 3px 3px;padding:7px 12px;font-family:IBM Plex Mono,monospace;'
+        f'font-size:11px;color:#666;">'
+        f'<strong style="color:#c8ff00">Fig {fig_num}</strong>'
+        f'{" — " + fig_desc[:120] if fig_desc else ""}'
+        f'</div>', unsafe_allow_html=True)
+
+    if show_raw:
+        with st.expander("raw metadata", expanded=False):
+            st.json({k: v for k, v in img_info.items() if k != "image"})
+
+
+def build_render_groups(img_list: List[Dict]) -> List[List[Dict]]:
+    seen: Dict[str, int] = {}
+    groups: List[List[Dict]] = []
+    for img in img_list:
+        fig_num = img.get("_spatial_fig_num", "")
+        if fig_num and fig_num in seen:
+            groups[seen[fig_num]].append(img)
+        else:
+            groups.append([img])
+            if fig_num:
+                seen[fig_num] = len(groups) - 1
+    return groups
+
+
+def render_groups_in_grid(
+    groups: List[List[Dict]], cols_per_row: int,
+    show_raw: bool, cached_figs: set = None
+) -> None:
+    if cached_figs is None:
+        cached_figs = set()
+    col_idx = 0
+    active_cols = None
+
+    def flush_row():
+        nonlocal col_idx, active_cols
+        col_idx = 0
+        active_cols = None
+
+    for group in groups:
+        if len(group) > 1:
+            flush_row()
+            fig_num   = group[0].get("_spatial_fig_num", "")
+            fig_desc  = group[0].get("_spatial_fig_desc", "")
+            is_cached = fig_num in cached_figs
+            badge = (
+                '<span class="cached-badge" style="font-size:9px;">✓ cached</span>'
+                if is_cached else ""
+            )
+            img_cards_html = ""
+            for img_info in group:
+                pil_img = img_info.get("image")
+                w  = img_info.get("width", 0)
+                h  = img_info.get("height", 0)
+                pg = img_info.get("page", "?")
+                if pil_img is not None:
+                    buf = io.BytesIO()
+                    pil_img.save(buf, format="JPEG", quality=85)
+                    b64 = base64.b64encode(buf.getvalue()).decode()
+                    img_tag = (
+                        f'<img src="data:image/jpeg;base64,{b64}" '
+                        f'style="width:100%;border-radius:2px;display:block;">'
+                    )
+                else:
+                    img_tag = (
+                        '<div style="height:80px;display:flex;align-items:center;'
+                        'justify-content:center;color:#333;font-size:11px;">image unavailable</div>'
+                    )
+                img_cards_html += (
+                    f'<div style="flex:1;min-width:0;">'
+                    f'<div style="background:#1a1a1a;border:1px solid #222;'
+                    f'border-top:2px solid #c8ff00;border-radius:3px 3px 0 0;'
+                    f'padding:6px 10px;font-family:IBM Plex Mono,monospace;font-size:10px;'
+                    f'display:flex;gap:8px;align-items:center;">'
+                    f'<span style="color:#444;">{w}×{h}px</span>'
+                    f'<span style="margin-left:auto;color:#333;">p.{pg}</span></div>'
+                    f'<div style="background:#0a0a0a;">{img_tag}</div></div>'
+                )
+            st.markdown(
+                f'<div style="border:1px solid #2a3a00;border-radius:4px;padding:10px;'
+                f'margin-bottom:16px;background:#0f1300;">'
+                f'<div style="font-family:IBM Plex Mono,monospace;font-size:10px;color:#c8ff00;'
+                f'margin-bottom:10px;letter-spacing:0.06em;display:flex;align-items:center;gap:10px;">'
+                f'Fig {fig_num}{(" — " + fig_desc[:100]) if fig_desc else ""}'
+                f'&nbsp;·&nbsp;{len(group)} parts {badge}</div>'
+                f'<div style="display:flex;gap:10px;align-items:flex-start;">{img_cards_html}</div>'
+                f'<div style="background:#0d0d0d;border:1px solid #1a2600;'
+                f'border-radius:0 0 3px 3px;padding:7px 12px;margin-top:10px;'
+                f'font-family:IBM Plex Mono,monospace;font-size:11px;color:#666;">'
+                f'<strong style="color:#c8ff00">Fig {fig_num}</strong>'
+                f'{(" — " + fig_desc[:120]) if fig_desc else ""}</div></div>',
+                unsafe_allow_html=True)
+            flush_row()
+        else:
+            if col_idx == 0 or active_cols is None:
+                active_cols = st.columns(cols_per_row, gap="small")
+            with active_cols[col_idx]:
+                fig_num = group[0].get("_spatial_fig_num", "")
+                render_figure_card(group[0], show_raw, is_cached=(fig_num in cached_figs))
+            col_idx += 1
+            if col_idx >= cols_per_row:
+                flush_row()
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+st.markdown(
+    '<div class="page-title">Figure <span class="accent">Inspector</span> + VLM</div>'
+    '<div class="page-subtitle">'
+    'Extracts captioned figures · Stage AC + DE · '
+    f'batch-{BATCH_SIZE} GPU inference · 4-bit NF4 · 1024px resize · persistent cache'
+    '</div>',
+    unsafe_allow_html=True)
+
+gpu_name = torch.cuda.get_device_name(0)
+st.markdown(
+    f'<div class="gpu-badge">▶ GPU ONLY — {gpu_name} · bfloat16 compute</div>',
+    unsafe_allow_html=True)
+st.markdown(
+    '<div class="quant-badge">◈ 4-bit NF4 quantisation · double-quant enabled · '
+    '~4× VRAM reduction</div>',
+    unsafe_allow_html=True)
+
+if not uploaded:
+    st.markdown("""
+    <div class="empty-state">
+        <div class="big">◈</div>
+        <div class="msg">
+            Drop a <strong style="color:#e8e6e0">PDF</strong> or
+            <strong style="color:#e8e6e0">DOCX</strong> in the sidebar.<br>
+            Only images with a <strong style="color:#c8ff00">Figure N</strong> caption are shown.<br><br>
+            Enable <strong style="color:#c8ff00">VLM analysis</strong> to run the
+            AC + DE pipeline in batches on your GPU.
+        </div>
+    </div>""", unsafe_allow_html=True)
+    st.stop()
+
+ext      = Path(uploaded.name).suffix.lower()
+doc_stem = Path(uploaded.name).stem
+
+file_bytes = uploaded.read()
+doc_name   = uploaded.name
+dh         = doc_hash(file_bytes)
+
+_cache_key = f"extraction_{dh}"
+if _cache_key not in st.session_state:
+    with st.spinner("Extracting captioned figures…"):
+        st.session_state[_cache_key] = dispatch_extraction(file_bytes, ext)
+
+ext_result = st.session_state[_cache_key]
+
+if not ext_result["success"]:
+    st.error(f"Extraction failed: {ext_result.get('error', 'unknown error')}")
+    st.stop()
+
+images = ext_result["images"]
+if not images:
+    st.warning("No captioned figures found. Make sure the document uses 'Figure N' captions.")
+    st.stop()
+
+cached_map: Dict[str, Dict] = cache_load_all(dh)
+cached_fig_nums = set(cached_map.keys())
+all_fig_nums    = {img.get("_spatial_fig_num", "") for img in images}
+new_fig_nums    = all_fig_nums - cached_fig_nums
+
+pages_set  = {img.get("page", 1) for img in images}
+vlm_status = f"GPU · CUDA · batch={BATCH_SIZE}" if enable_vlm else "OFF"
+
+st.markdown(f"""
+<div class="stats-bar">
+    <div class="stat-item"><div class="stat-label">Captioned Figures</div>
+      <div class="stat-value">{len(images)}</div></div>
+    <div class="stat-item"><div class="stat-label">Pages with figures</div>
+      <div class="stat-value">{len(pages_set)}</div></div>
+    <div class="stat-item"><div class="stat-label">Cached</div>
+      <div class="stat-value">{len(cached_fig_nums)}</div></div>
+    <div class="stat-item"><div class="stat-label">Pending</div>
+      <div class="stat-value {'gray' if not new_fig_nums else ''}">{len(new_fig_nums)}</div></div>
+    <div class="stat-item"><div class="stat-label">Batch size</div>
+      <div class="stat-value">{BATCH_SIZE}</div></div>
+    <div class="stat-item"><div class="stat-label">VLM Pipeline</div>
+      <div class="stat-value {'gray' if not enable_vlm else ''}">{vlm_status}</div></div>
+</div>""", unsafe_allow_html=True)
+
+
+# ── SECTION 1 — EXTRACTED FIGURES ───────────────────────────
+
+st.markdown(
+    '<div style="font-family:IBM Plex Mono,monospace;font-size:14px;font-weight:600;'
+    'color:#c8ff00;letter-spacing:0.05em;margin-bottom:16px;">① EXTRACTED FIGURES</div>',
+    unsafe_allow_html=True)
+
+if group_by_page_sidebar:
+    pages = sorted({img.get("page", 1) for img in images})
+    for pg in pages:
+        page_imgs = [img for img in images if img.get("page", 1) == pg]
+        st.markdown(
+            f'<div style="display:flex;align-items:center;gap:12px;margin:24px 0 12px;">'
+            f'<span style="font-family:IBM Plex Mono,monospace;font-size:13px;font-weight:600;'
+            f'color:#c8ff00;">PAGE {pg}</span>'
+            f'<span style="font-family:IBM Plex Mono,monospace;font-size:11px;color:#333;">'
+            f'{len(page_imgs)} figure{"s" if len(page_imgs)!=1 else ""}</span>'
+            f'<div style="flex:1;height:1px;background:#1a1a1a;"></div></div>',
+            unsafe_allow_html=True)
+        groups = build_render_groups(page_imgs)
+        render_groups_in_grid(groups, cols_per_row, show_raw_meta, cached_fig_nums)
+else:
+    groups = build_render_groups(images)
+    render_groups_in_grid(groups, cols_per_row, show_raw_meta, cached_fig_nums)
+
+st.markdown('<div style="height:24px;"></div>', unsafe_allow_html=True)
+with st.expander("▸ full extraction table", expanded=False):
+    import pandas as pd
+    rows = []
+    for i, img in enumerate(images):
+        fn = img.get("_spatial_fig_num", "—")
+        rows.append({
+            "#":       i + 1,
+            "page":    img.get("page", "?"),
+            "fig_num": fn,
+            "caption": (img.get("_spatial_fig_desc", "") or "")[:80],
+            "size":    f"{img.get('width',0)}×{img.get('height',0)}",
+            "cached":  "✓" if fn in cached_fig_nums else "",
+        })
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+if st.button("⬇ Export figure metadata (JSON)", type="primary"):
+    export = [
+        {
+            "index":    i,
+            "page":     img.get("page"),
+            "doc_page": img.get("doc_page"),
+            "width":    img.get("width"),
+            "height":   img.get("height"),
+            "fig_num":  img.get("_spatial_fig_num"),
+            "fig_desc": img.get("_spatial_fig_desc"),
+        }
+        for i, img in enumerate(images)
+    ]
+    st.download_button(
+        "Save JSON",
+        data=_json.dumps(export, indent=2),
+        file_name=f"{doc_stem}_figures.json",
+        mime="application/json")
+
+
+# ── SECTION 2 — CACHE VIEWER ─────────────────────────────────
+
+st.markdown('<div style="height:12px;"></div>', unsafe_allow_html=True)
+st.markdown(
+    '<div style="height:1px;background:linear-gradient(90deg,transparent,#2a3a00,transparent);'
+    'margin:8px 0 24px;"></div>', unsafe_allow_html=True)
+st.markdown(
+    '<div style="font-family:IBM Plex Mono,monospace;font-size:14px;font-weight:600;'
+    'color:#c8ff00;letter-spacing:0.05em;margin-bottom:8px;">② CACHED RESULTS</div>'
+    '<div style="font-size:12px;color:#444;font-family:IBM Plex Sans,sans-serif;margin-bottom:16px;">'
+    'Figures already processed — click any to inspect without re-running the pipeline.</div>',
+    unsafe_allow_html=True)
+
+if not cached_map:
+    st.markdown("""
+    <div style="background:#111;border:1px dashed #222;border-radius:4px;padding:20px;
+    text-align:center;font-family:IBM Plex Mono,monospace;color:#333;font-size:12px;">
+        No cached results yet for this document.
+        Run the VLM pipeline below to start building the cache.
+    </div>""", unsafe_allow_html=True)
+else:
+    total_cached_entities  = sum(
+        len((v.get("stage_de") or {}).get("entities", []))
+        for v in cached_map.values()
+        if isinstance((v.get("stage_de") or {}), dict))
+    total_cached_relations = sum(
+        len((v.get("stage_de") or {}).get("relations", []))
+        for v in cached_map.values()
+        if isinstance((v.get("stage_de") or {}), dict))
+    st.markdown(f"""
+    <div class="cache-bar">
+        <div><div class="cache-bar-count">{len(cached_map)}</div>
+          <div class="cache-bar-label">Figures cached</div></div>
+        <div class="cache-bar-divider"></div>
+        <div><div class="cache-bar-count" style="font-size:20px;">{total_cached_entities}</div>
+          <div class="cache-bar-label">Total entities</div></div>
+        <div class="cache-bar-divider"></div>
+        <div><div class="cache-bar-count" style="font-size:20px;">{total_cached_relations}</div>
+          <div class="cache-bar-label">Total relations</div></div>
+        <div class="cache-bar-divider"></div>
+        <div class="cache-bar-msg"><strong>{len(new_fig_nums)}</strong> figure(s) not yet processed.<br>
+          Click a figure below to view its cached result.</div>
+    </div>""", unsafe_allow_html=True)
+
+    if "cache_selected_fig" not in st.session_state:
+        st.session_state["cache_selected_fig"] = None
+
+    btn_cols = st.columns(min(len(cached_map), 8))
+    for i, (fn, cached) in enumerate(
+        sorted(cached_map.items(), key=lambda x: (len(x[0]), x[0]))
+    ):
+        col          = btn_cols[i % len(btn_cols)]
+        caption_short = (cached.get("fig_desc") or "")[:20]
+        disc  = (cached.get("stage_ac") or {}).get("discipline", "?") if isinstance(cached.get("stage_ac"), dict) else "?"
+        e_cnt = len((cached.get("stage_de") or {}).get("entities", [])) if isinstance(cached.get("stage_de"), dict) else 0
+        r_cnt = len((cached.get("stage_de") or {}).get("relations", [])) if isinstance(cached.get("stage_de"), dict) else 0
+        with col:
+            if col.button(
+                f"Fig {fn}", key=f"view_cached_{fn}",
+                help=f"{caption_short} | {disc} | {e_cnt}E {r_cnt}R"
+            ):
+                st.session_state["cache_selected_fig"] = fn
+                st.rerun()
+
+    sel_fn = st.session_state.get("cache_selected_fig")
+    if sel_fn and sel_fn in cached_map:
+        st.markdown(
+            f'<div style="font-family:IBM Plex Mono,monospace;font-size:11px;color:#444;'
+            f'margin:12px 0 4px;">Viewing cached result for '
+            f'<span style="color:#c8ff00">Fig {sel_fn}</span></div>',
+            unsafe_allow_html=True)
+        with st.container():
+            render_cached_result(cached_map[sel_fn])
+        col_del, _ = st.columns([1, 4])
+        with col_del:
+            if st.button(f"🗑 Remove Fig {sel_fn} from cache", key=f"del_{sel_fn}"):
+                cache_delete_fig(dh, sel_fn)
+                st.session_state["cache_selected_fig"] = None
+                st.rerun()
+
+    with st.expander("⚠ Cache management", expanded=False):
+        st.markdown(
+            f'<div style="font-size:11px;color:#555;font-family:IBM Plex Mono,monospace;'
+            f'margin-bottom:10px;">Cache file: <code>{DB_PATH.resolve()}</code><br>'
+            f'Entries for this document: {len(cached_map)}</div>',
+            unsafe_allow_html=True)
+        if st.button("🗑 Clear ALL preprocessed data for this document", key="clear_doc_cache"):
+            _pre.clear_preprocessing(dh)
+            st.session_state["cache_selected_fig"] = None
+            st.rerun()
+
+
+# ── SECTION 3 — VLM PIPELINE ─────────────────────────────────
+
+st.markdown('<div style="height:12px;"></div>', unsafe_allow_html=True)
+st.markdown(
+    '<div style="height:1px;background:linear-gradient(90deg,transparent,#2a3a00,transparent);'
+    'margin:8px 0 24px;"></div>', unsafe_allow_html=True)
+st.markdown(
+    f'<div style="font-family:IBM Plex Mono,monospace;font-size:14px;font-weight:600;'
+    f'color:#c8ff00;letter-spacing:0.05em;margin-bottom:8px;">'
+    f'③ VLM PIPELINE — AC + DE · BATCH={BATCH_SIZE}</div>'
+    f'<div style="font-size:12px;color:#444;font-family:IBM Plex Sans,sans-serif;margin-bottom:20px;">'
+    f'Stage AC classifies and identifies discipline. '
+    f'Stage DE extracts entities and relations. '
+    f'Images resized to ≤{MAX_IMAGE_PX}px. Model quantised to 4-bit NF4. '
+    f'Cached figures skipped automatically.</div>',
+    unsafe_allow_html=True)
+
+if not enable_vlm:
+    st.markdown("""
+    <div style="background:#111;border:1px dashed #222;border-radius:4px;padding:24px;
+    text-align:center;font-family:IBM Plex Mono,monospace;color:#333;font-size:12px;">
+        Enable <span style="color:#c8ff00">VLM analysis</span> in the sidebar to run
+        <span style="color:#c8ff00">Qwen2.5-VL-7B-Instruct (4-bit NF4)</span> on your GPU.
+    </div>""", unsafe_allow_html=True)
+else:
+    pending_images = [
+        img for img in images
+        if img.get("_spatial_fig_num", "") not in cached_fig_nums
+    ]
+    total_pending = len(pending_images)
+    total_all     = len(images)
+
+    if total_pending == 0:
+        st.markdown(f"""
+        <div style="background:rgba(200,255,0,0.04);border:1px solid rgba(200,255,0,0.2);
+        border-radius:4px;padding:20px;text-align:center;font-family:IBM Plex Mono,monospace;">
+            <div style="font-size:20px;color:#c8ff00;font-weight:700;margin-bottom:6px;">
+              ✓ All {total_all} figure(s) are cached</div>
+            <div style="font-size:12px;color:#555;">Nothing new to process.
+              View results in the Cached Results section above.</div>
+        </div>""", unsafe_allow_html=True)
+    else:
+        n_batches = (total_pending + BATCH_SIZE - 1) // BATCH_SIZE
+        if cached_fig_nums:
+            st.markdown(f"""
+            <div style="background:rgba(200,255,0,0.03);border:1px solid rgba(200,255,0,0.12);
+            border-radius:4px;padding:12px 18px;margin-bottom:16px;
+            font-family:IBM Plex Mono,monospace;font-size:12px;">
+                <span style="color:#c8ff00;font-weight:700;">{len(cached_fig_nums)}</span>
+                <span style="color:#555;"> figure(s) already cached and will be skipped — </span>
+                <span style="color:#aaa;font-weight:700;">{total_pending}</span>
+                <span style="color:#555;"> remaining in </span>
+                <span style="color:#c8ff00;font-weight:700;">{n_batches}</span>
+                <span style="color:#555;"> batch{"es" if n_batches != 1 else ""} of ≤{BATCH_SIZE}.</span>
+            </div>""", unsafe_allow_html=True)
+
+        run_vlm = st.button(
+            f"▶  Run VLM Pipeline — {total_pending} figure(s) · {n_batches} batch(es)"
+        )
+
+        if run_vlm:
+            st.markdown(
+                f'<div style="font-family:IBM Plex Mono,monospace;font-size:11px;color:#444;'
+                f'margin-bottom:16px;">Model: <span style="color:#a78bfa">{LOCAL_MODEL_NAME}</span>'
+                f' · Device: <span style="color:#c8ff00">CUDA · {torch.cuda.get_device_name(0)}</span>'
+                f' · dtype: <span style="color:#c8ff00">bfloat16</span>'
+                f' · Batch: <span style="color:#c8ff00">{BATCH_SIZE}</span>'
+                f' · Max px: <span style="color:#c8ff00">{MAX_IMAGE_PX}</span></div>',
+                unsafe_allow_html=True)
+
+            all_new_results: List[Dict] = []
+            progress_bar = st.progress(0, text="Starting GPU VLM pipeline…")
+            pipeline_ok  = True
+            t_run_start  = time.perf_counter()
+
+            elapsed_placeholder = st.empty()
+
+            for batch_start in range(0, total_pending, BATCH_SIZE):
+                batch = pending_images[batch_start: batch_start + BATCH_SIZE]
+
+                elapsed_so_far = time.perf_counter() - t_run_start
+                elapsed_placeholder.markdown(
+                    f'<div style="font-family:IBM Plex Mono,monospace;font-size:11px;'
+                    f'color:#555;margin-bottom:8px;">'
+                    f'⏱ Elapsed: <span style="color:#c8ff00">{fmt_seconds(elapsed_so_far)}</span>'
+                    f' · Figures processed: <span style="color:#c8ff00">{len(all_new_results)}</span>'
+                    f'/{total_pending}</div>',
+                    unsafe_allow_html=True)
+
+                try:
+                    batch_results = run_vlm_batch(
+                        batch, dh, doc_name,
+                        progress_bar,
+                        global_idx=batch_start,
+                        total_pending=total_pending,
+                    )
+                    all_new_results.extend(batch_results)
+                except _HaltPipeline as exc:
+                    progress_bar.empty()
+                    elapsed_placeholder.empty()
+                    st.markdown(f"""
+                    <div class="halt-banner">
+                      <div class="halt-title">🚫 Pipeline halted — GPU inference error</div>
+                      <div style="margin:4px 0;">{str(exc)[:300]}</div>
+                      <div class="halt-sub">
+                        Processed {len(all_new_results)} of {total_pending} pending figure(s).<br>
+                        Already-processed figures are safely saved in the cache.
+                      </div>
+                    </div>""", unsafe_allow_html=True)
+                    pipeline_ok = False
+                    break
+                except Exception as exc:
+                    progress_bar.empty()
+                    elapsed_placeholder.empty()
+                    st.markdown(f"""
+                    <div class="halt-banner">
+                      <div class="halt-title">⚠️ Unexpected error — pipeline stopped</div>
+                      <div style="margin:4px 0;">{str(exc)[:300]}</div>
+                      <div class="halt-sub">Stopped at batch starting index {batch_start}.
+                        Already-processed figures are safely saved.</div>
+                    </div>""", unsafe_allow_html=True)
+                    pipeline_ok = False
+                    break
+
+            t_total = time.perf_counter() - t_run_start
+
+            if pipeline_ok:
+                progress_bar.progress(
+                    1.0,
+                    text=f"Done — {len(all_new_results)} figure(s) processed "
+                         f"in {fmt_seconds(t_total)}.")
+                elapsed_placeholder.markdown(
+                    f'<div style="font-family:IBM Plex Mono,monospace;font-size:12px;'
+                    f'color:#555;margin-bottom:8px;">'
+                    f'✓ Pipeline complete · Total time: '
+                    f'<span style="color:#c8ff00;font-weight:700;">{fmt_seconds(t_total)}</span>'
+                    f' · Avg per figure: '
+                    f'<span style="color:#c8ff00;font-weight:700;">'
+                    f'{fmt_seconds(t_total / max(len(all_new_results), 1))}</span>'
+                    f'</div>',
+                    unsafe_allow_html=True)
+
+            if all_new_results:
+                st.markdown(
+                    '<div style="font-family:IBM Plex Mono,monospace;font-size:13px;font-weight:600;'
+                    'color:#c8ff00;margin:24px 0 12px;letter-spacing:0.05em;">RUN SUMMARY</div>',
+                    unsafe_allow_html=True)
+
+                total_entities  = sum(
+                    len((r.get("stage_de") or {}).get("entities", []))
+                    for r in all_new_results if isinstance(r.get("stage_de"), dict))
+                total_relations = sum(
+                    len((r.get("stage_de") or {}).get("relations", []))
+                    for r in all_new_results if isinstance(r.get("stage_de"), dict))
+                disciplines = [
+                    (r.get("stage_ac") or {}).get("discipline", "Unknown")
+                    for r in all_new_results if isinstance(r.get("stage_ac"), dict)]
+                types = [
+                    (r.get("stage_ac") or {}).get("image_class", "Other")
+                    for r in all_new_results if isinstance(r.get("stage_ac"), dict)]
+                top_disc = Counter(disciplines).most_common(1)[0][0] if disciplines else "—"
+                top_type = Counter(types).most_common(1)[0][0] if types else "—"
+                avg_per_fig = t_total / max(len(all_new_results), 1)
+
+                st.markdown(f"""
+                <div class="summary-grid" style="grid-template-columns:repeat(6,1fr);">
+                  <div class="summary-cell">
+                    <div class="summary-cell-label">Processed</div>
+                    <div class="summary-cell-value">{len(all_new_results)}</div>
+                    <div class="summary-cell-sub">this run</div></div>
+                  <div class="summary-cell">
+                    <div class="summary-cell-label">Total Time</div>
+                    <div class="summary-cell-value" style="font-size:11px;">{fmt_seconds(t_total)}</div></div>
+                  <div class="summary-cell">
+                    <div class="summary-cell-label">Avg / Fig</div>
+                    <div class="summary-cell-value" style="font-size:11px;">{fmt_seconds(avg_per_fig)}</div></div>
+                  <div class="summary-cell">
+                    <div class="summary-cell-label">New Entities</div>
+                    <div class="summary-cell-value">{total_entities}</div></div>
+                  <div class="summary-cell">
+                    <div class="summary-cell-label">Top Discipline</div>
+                    <div class="summary-cell-value" style="font-size:11px;">{top_disc}</div></div>
+                  <div class="summary-cell">
+                    <div class="summary-cell-label">Top Type</div>
+                    <div class="summary-cell-value" style="font-size:11px;">{top_type[:10]}</div></div>
+                </div>""", unsafe_allow_html=True)
+
+                st.markdown('<div style="height:16px;"></div>', unsafe_allow_html=True)
+
+                fresh_cache = cache_load_all(dh)
+                all_export  = [
+                    {k: v for k, v in r.items() if k not in ("img_b64", "image")}
+                    for r in fresh_cache.values()
+                ]
+                st.download_button(
+                    "⬇ Export ALL cached results for this document (JSON)",
+                    data=_json.dumps(all_export, indent=2),
+                    file_name=f"{doc_stem}_vlm_cache.json",
+                    mime="application/json")
+
+                st.info(
+                    "Reload the page or re-upload the same document to see all results "
+                    "in the Cached Results section.")
+
+
+# ============================================================
+# ── SECTION 3.5 — ENTITY & RELATION PREPROCESSING ───────────
+# ============================================================
+# Reads cached VLM outputs and runs:
+#   Pass 1 — Global ID Assignment  (GE_<12hex> per raw entity)
+#   Pass 2 — Normalization         (name, type, description)
+#   Pass 3 — Per-figure Dedup      (within each figure)
+#   Pass 3b— Global Dedup          (across all figures → KG_<12hex>)
+#   + Relation Dedup               (canonical src/tgt → dedup_relations)
+# All stored in fig_inspector_cache.db (new pre_* tables).
+# ============================================================
+
+st.markdown('<div style="height:12px;"></div>', unsafe_allow_html=True)
+st.markdown(
+    '<div style="height:1px;background:linear-gradient(90deg,transparent,#2a3a00,transparent);'
+    'margin:8px 0 24px;"></div>',
+    unsafe_allow_html=True)
+st.markdown(
+    '<div style="font-family:IBM Plex Mono,monospace;font-size:14px;font-weight:600;'
+    'color:#c8ff00;letter-spacing:0.05em;margin-bottom:8px;">③.5 ENTITY & RELATION PREPROCESSING</div>'
+    '<div style="font-size:12px;color:#444;font-family:IBM Plex Sans,sans-serif;margin-bottom:20px;">'
+    'Normalises and deduplicates all cached VLM entities and relations in 3 passes before any KG is built. '
+    'Output is stored in <code>fig_inspector_cache.db</code> (pre_* tables) and is ready for the KG builder.'
+    '</div>',
+    unsafe_allow_html=True)
+
+# ── lazy-import preprocess_engine ────────────────────────────
+try:
+    import preprocess_engine as _pre
+    _PRE_AVAILABLE = True
+except ImportError:
+    _PRE_AVAILABLE = False
+
+if not _PRE_AVAILABLE:
+    st.markdown("""
+    <div class="halt-banner">
+      <div class="halt-title">preprocess_engine.py not found</div>
+      <div class="halt-sub">Place <code>preprocess_engine.py</code> in the same directory as
+      <code>app.py</code> and restart Streamlit.</div>
+    </div>""", unsafe_allow_html=True)
+else:
+    # Reload cache in case VLM just ran
+    _pre_cached_map: Dict[str, Dict] = cache_load_all(dh)
+    _pre_fig_count  = len(_pre_cached_map)
+    _pre_run_meta   = _pre.get_run_meta(dh)
+
+    # ── Pass overview ─────────────────────────────────────────
+    st.markdown("""
+    <div style="background:#0a0a0a;border:1px solid #1a3000;border-radius:4px;
+    margin-bottom:16px;overflow:hidden;">
+      <div style="display:flex;align-items:center;gap:12px;padding:8px 14px;
+      background:#0d1800;border-bottom:1px solid #1a3000;">
+        <span class="kg-pass-num">PASS 1</span>
+        <span class="kg-pass-label">Global ID Assignment — SHA-256(raw_name::raw_type) → GE_&lt;12hex&gt;</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;padding:8px 14px;border-bottom:1px solid #111;">
+        <span class="kg-pass-num">PASS 2</span>
+        <span class="kg-pass-label">Normalization — lowercase · strip · collapse spaces · canonical type mapping</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;padding:8px 14px;border-bottom:1px solid #111;">
+        <span class="kg-pass-num">PASS 3</span>
+        <span class="kg-pass-label">Per-figure Dedup — merge identical norm_key rows within each figure</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;padding:8px 14px;border-bottom:1px solid #111;">
+        <span class="kg-pass-num">PASS 3b</span>
+        <span class="kg-pass-label">Global Dedup — SHA-256(norm_name::norm_type) → KG_&lt;12hex&gt; · merge across all figures</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;padding:8px 14px;">
+        <span class="kg-pass-num">REL</span>
+        <span class="kg-pass-label">Relation Dedup — remap local_id → KG_id · deduplicate across figures</span>
+      </div>
+    </div>""", unsafe_allow_html=True)
+
+    # ── Summary stats grid ────────────────────────────────────
+    _pre_global_ent_count = len(_pre.get_global_entities(dh, limit=1_000_000)) if _pre_run_meta else 0
+    _pre_rel_count        = len(_pre.get_dedup_relations(dh, limit=1_000_000)) if _pre_run_meta else 0
+
+    st.markdown(f"""
+    <div class="kg-stat-grid">
+      <div class="kg-stat-cell">
+        <div class="kg-stat-label">Cached Figures</div>
+        <div class="kg-stat-value">{_pre_fig_count}</div>
+        <div class="kg-stat-sub">available as input</div>
+      </div>
+      <div class="kg-stat-cell">
+        <div class="kg-stat-label">Global Entities</div>
+        <div class="kg-stat-value">{"—" if not _pre_run_meta else _pre_run_meta.get("global_entities", 0)}</div>
+        <div class="kg-stat-sub">after deduplication</div>
+      </div>
+      <div class="kg-stat-cell">
+        <div class="kg-stat-label">Dedup Relations</div>
+        <div class="kg-stat-value">{"—" if not _pre_run_meta else _pre_run_meta.get("dedup_relations", 0)}</div>
+        <div class="kg-stat-sub">after deduplication</div>
+      </div>
+      <div class="kg-stat-cell">
+        <div class="kg-stat-label">Last Run</div>
+        <div class="kg-stat-value" style="font-size:11px;">{"never" if not _pre_run_meta else (_pre_run_meta.get("run_ts","")[:16])}</div>
+        <div class="kg-stat-sub">{"" if not _pre_run_meta else f"{_pre_run_meta.get('runtime_seconds',0):.1f}s"}</div>
+      </div>
+    </div>""", unsafe_allow_html=True)
+
+    if _pre_fig_count == 0:
+        st.markdown("""
+        <div style="background:#111;border:1px dashed #222;border-radius:4px;padding:20px;
+        text-align:center;font-family:IBM Plex Mono,monospace;color:#333;font-size:12px;">
+            No cached VLM results yet for this document.<br>
+            Run the <span style="color:#c8ff00">VLM Pipeline</span> (Section ③) first.
+        </div>""", unsafe_allow_html=True)
+    else:
+        # ── Run / Clear buttons ───────────────────────────────
+        _pre_col1, _pre_col2 = st.columns([3, 1])
+        with _pre_col1:
+            _run_pre = st.button(
+                f"▶  Run Preprocessing — {_pre_fig_count} figure(s) · 3 passes + relation dedup",
+                key="run_preprocessing",
+            )
+        with _pre_col2:
+            _clear_pre = st.button("🗑 Clear preprocessed data", key="clear_preprocessing")
+
+        if _clear_pre:
+            _pre.clear_preprocessing(dh)
+            # clear any session state keys that cache preprocessed data
+            for key in list(st.session_state.keys()):
+                if key.startswith("pre_") or key == f"extraction_{dh}":
+                    del st.session_state[key]
+            st.success("Preprocessed data cleared.")
+            st.rerun()
+
+        if _run_pre:
+            _pre_progress = st.progress(0, text="Pass 1 — Global ID Assignment…")
+            _pre_status   = st.empty()
+
+            _pre_progress.progress(10, text="Pass 1 — Global ID Assignment…")
+            _pre_status.markdown(
+                '<div style="font-family:IBM Plex Mono,monospace;font-size:11px;color:#555;">'
+                'Assigning GE_ global IDs to all raw entities…</div>',
+                unsafe_allow_html=True)
+
+            _t_pre = time.perf_counter()
+            _pre_stats = _pre.run_preprocessing(
+                figures=list(_pre_cached_map.values()),
+                doc_hash=dh,
+                doc_name=doc_name,
+            )
+            _pre_elapsed = time.perf_counter() - _t_pre
+
+            _pre_progress.progress(100, text=f"Done in {_pre_stats.runtime_seconds:.1f}s")
+            _pre_status.empty()
+
+            if _pre_stats.errors:
+                for _err in _pre_stats.errors:
+                    st.error(f"Preprocessing error: {_err}")
+            else:
+                st.success(
+                    f"✓ Preprocessing complete in {_pre_stats.runtime_seconds:.2f}s — "
+                    f"{_pre_stats.global_entities} global entities · "
+                    f"{_pre_stats.dedup_relations} dedup relations"
+                )
+
+            # ── Run stats ─────────────────────────────────────
+            st.markdown(f"""
+            <div style="margin:16px 0 8px;font-family:IBM Plex Mono,monospace;font-size:10px;
+            letter-spacing:0.12em;color:#3a5000;text-transform:uppercase;">Run Statistics</div>
+            <div class="kg-stat-grid" style="grid-template-columns:repeat(4,1fr);">
+              <div class="kg-stat-cell">
+                <div class="kg-stat-label">Raw Entities</div>
+                <div class="kg-stat-value">{_pre_stats.raw_entities}</div>
+                <div class="kg-stat-sub">from {_pre_stats.figures_processed} figures</div>
+              </div>
+              <div class="kg-stat-cell">
+                <div class="kg-stat-label">After Fig Dedup</div>
+                <div class="kg-stat-value">{_pre_stats.fig_dedup_entities}</div>
+                <div class="kg-stat-sub">{_pre_stats.entities_merged} merged within figures</div>
+              </div>
+              <div class="kg-stat-cell">
+                <div class="kg-stat-label">Global Entities</div>
+                <div class="kg-stat-value">{_pre_stats.global_entities}</div>
+                <div class="kg-stat-sub">{_pre_stats.duplicate_entity_pct}% dup rate</div>
+              </div>
+              <div class="kg-stat-cell">
+                <div class="kg-stat-label">Dedup Relations</div>
+                <div class="kg-stat-value">{_pre_stats.dedup_relations}</div>
+                <div class="kg-stat-sub">{_pre_stats.relations_merged} merged across figs</div>
+              </div>
+            </div>""", unsafe_allow_html=True)
+
+            st.rerun()
+
+        # ── BROWSER (only when data exists) ───────────────────
+        if _pre_run_meta:
+            st.markdown(
+                '<div style="font-family:IBM Plex Mono,monospace;font-size:12px;font-weight:600;'
+                'color:#c8ff00;margin:24px 0 10px;letter-spacing:0.06em;">PREPROCESSED DATA BROWSER</div>',
+                unsafe_allow_html=True)
+
+            _pre_tabs = st.tabs(["Per-Figure Dedup", "Global Entities", "Relations", "Export"])
+
+            # ── Tab 1 — Per-figure ────────────────────────────
+            with _pre_tabs[0]:
+                _fig_list = _pre.get_fig_list(dh)
+                if not _fig_list:
+                    st.info("No per-figure data found. Run preprocessing first.")
+                else:
+                    _sel_fig = st.selectbox(
+                        "Select figure", _fig_list,
+                        format_func=lambda x: f"Fig {x}",
+                        key="pre_fig_select",
+                        label_visibility="collapsed",
+                    )
+                    _fig_ents = _pre.get_fig_entities(dh, _sel_fig)
+
+                    st.markdown(
+                        f'<div style="font-family:IBM Plex Mono,monospace;font-size:10px;'
+                        f'color:#444;margin-bottom:8px;">'
+                        f'{len(_fig_ents)} unique entities in Fig {_sel_fig} after per-figure dedup</div>',
+                        unsafe_allow_html=True)
+
+                    # Header
+                    st.markdown("""
+                    <div style="display:flex;gap:8px;padding:4px 0;
+                    border-bottom:1px solid #1a3000;
+                    font-family:IBM Plex Mono,monospace;font-size:9px;color:#3a5000;
+                    letter-spacing:0.1em;text-transform:uppercase;">
+                      <span style="min-width:90px;">Entity ID</span>
+                      <span style="min-width:150px;">Name</span>
+                      <span style="min-width:120px;">Type</span>
+                      <span>Description</span>
+                    </div>""", unsafe_allow_html=True)
+
+                    for _fe in _fig_ents:
+                        _desc = (_fe.get("description") or "")[:60]
+                        st.markdown(f"""
+                        <div class="kg-entity-row">
+                          <span class="kg-cid" style="min-width:90px;">{_fe['entity_id']}</span>
+                          <span class="kg-name" style="min-width:150px;">{_fe['name']}</span>
+                          <span class="kg-type">{_fe['type']}</span>
+                          <span style="color:#444;font-size:9px;font-family:IBM Plex Mono,monospace;">
+                          {_desc}</span>
+                        </div>""", unsafe_allow_html=True)
+
+            # ── Tab 2 — Global entities ───────────────────────
+            with _pre_tabs[1]:
+                _search_global = st.text_input(
+                    "Search global entities",
+                    placeholder="e.g. pump, valve, duct…",
+                    key="pre_global_search",
+                    label_visibility="collapsed",
+                )
+                _global_ents = _pre.get_global_entities(dh, search=_search_global, limit=300)
+
+                st.markdown(
+                    f'<div style="font-family:IBM Plex Mono,monospace;font-size:10px;'
+                    f'color:#444;margin-bottom:8px;">'
+                    f'{len(_global_ents)} global entities shown</div>',
+                    unsafe_allow_html=True)
+
+                # Header
+                st.markdown("""
+                <div style="display:flex;gap:8px;padding:4px 0;
+                border-bottom:1px solid #1a3000;
+                font-family:IBM Plex Mono,monospace;font-size:9px;color:#3a5000;
+                letter-spacing:0.1em;text-transform:uppercase;">
+                  <span style="min-width:110px;">Entity ID</span>
+                  <span style="min-width:160px;">Name</span>
+                  <span style="min-width:120px;">Type</span>
+                  <span style="min-width:50px;">Count</span>
+                  <span>Source Figures</span>
+                </div>""", unsafe_allow_html=True)
+
+                for _ge in _global_ents[:150]:
+                    _figs = _json.loads(_ge.get("source_figures") or "[]")
+                    _fig_str = ", ".join(f"Fig {f}" for f in _figs[:5])
+                    if len(_figs) > 5:
+                        _fig_str += f" +{len(_figs)-5}"
+                    st.markdown(f"""
+                    <div class="kg-entity-row">
+                      <span class="kg-cid">{_ge['entity_id']}</span>
+                      <span class="kg-name">{_ge['name']}</span>
+                      <span class="kg-type">{_ge['type']}</span>
+                      <span style="color:#c8ff00;font-family:IBM Plex Mono,monospace;font-size:10px;
+                      min-width:40px;">×{_ge['appearance_count']}</span>
+                      <span style="color:#444;font-size:9px;font-family:IBM Plex Mono,monospace;">
+                      {_fig_str}</span>
+                    </div>""", unsafe_allow_html=True)
+
+                if len(_global_ents) > 150:
+                    st.markdown(
+                        f'<div style="font-size:10px;color:#444;font-family:IBM Plex Mono,monospace;'
+                        f'margin-top:6px;">… +{len(_global_ents)-150} more. Use search to filter.</div>',
+                        unsafe_allow_html=True)
+
+            # ── Tab 3 — Relations ─────────────────────────────
+            with _pre_tabs[2]:
+                _dedup_rels = _pre.get_dedup_relations(dh, limit=300)
+
+                st.markdown(
+                    f'<div style="font-family:IBM Plex Mono,monospace;font-size:10px;'
+                    f'color:#444;margin-bottom:8px;">'
+                    f'{len(_dedup_rels)} deduplicated relations</div>',
+                    unsafe_allow_html=True)
+
+                for _dr in _dedup_rels[:150]:
+                    _rfigs = _json.loads(_dr.get("source_figures") or "[]")
+                    _rfig_str = ", ".join(f"Fig {f}" for f in _rfigs[:4])
+                    if len(_rfigs) > 4:
+                        _rfig_str += f" +{len(_rfigs)-4}"
+                    _lbl_html = (
+                        f'<span class="er-arrow">{_dr["label"]}</span>'
+                        if _dr.get("label") else ""
+                    )
+                    _occ = _dr.get("occurrence_count", 1)
+                    st.markdown(f"""
+                    <div class="kg-rel-row">
+                      <span class="kg-rel-src">{_dr.get('src_name') or _dr['source_entity_id'][:10]}</span>
+                      <span style="color:#444;font-size:9px;">──</span>
+                      <span class="kg-rel-type">{_dr['relation']}</span>
+                      <span style="color:#444;font-size:9px;">──▶</span>
+                      <span class="kg-rel-tgt">{_dr.get('tgt_name') or _dr['target_entity_id'][:10]}</span>
+                      {_lbl_html}
+                      <span style="color:#3a5000;font-size:9px;font-family:IBM Plex Mono,monospace;
+                      margin-left:auto;">×{_occ} · {_rfig_str}</span>
+                    </div>""", unsafe_allow_html=True)
+
+                if len(_dedup_rels) > 150:
+                    st.markdown(
+                        f'<div style="font-size:10px;color:#444;font-family:IBM Plex Mono,monospace;'
+                        f'margin-top:6px;">… +{len(_dedup_rels)-150} more relations.</div>',
+                        unsafe_allow_html=True)
+
+            # ── Tab 4 — Export ────────────────────────────────
+            with _pre_tabs[3]:
+                st.markdown(
+                    '<div style="font-size:12px;color:#666;font-family:IBM Plex Mono,monospace;'
+                    'margin-bottom:12px;">'
+                    'Export global entities + deduplicated relations as JSON.<br>'
+                    'This is the clean input for the KG builder (Section ④).</div>',
+                    unsafe_allow_html=True)
+
+                _pre_export_cols = st.columns(2)
+                with _pre_export_cols[0]:
+                    st.download_button(
+                        "⬇ Export Preprocessed Data (JSON)",
+                        data=_pre.export_preprocessed_json(dh),
+                        file_name=f"{doc_stem}_preprocessed.json",
+                        mime="application/json",
+                        key="pre_export_json",
+                    )
+                with _pre_export_cols[1]:
+                    # per-figure dedup for all figs
+                    _all_fig_dedup = {}
+                    for _fn in _pre.get_fig_list(dh):
+                        _all_fig_dedup[_fn] = _pre.get_fig_entities(dh, _fn)
+                    st.download_button(
+                        "⬇ Export Per-Figure Dedup (JSON)",
+                        data=_json.dumps(_all_fig_dedup, indent=2),
+                        file_name=f"{doc_stem}_fig_dedup.json",
+                        mime="application/json",
+                        key="pre_export_fig_dedup",
+                    )
+
+        # ── Management ────────────────────────────────────────
+        with st.expander("⚠ Preprocessing data management", expanded=False):
+            st.markdown(
+                f'<div style="font-size:11px;color:#555;font-family:IBM Plex Mono,monospace;'
+                f'margin-bottom:10px;">'
+                f'Stored in: <code>{_pre.DB_PATH.resolve()}</code><br>'
+                f'Tables: pre_fig_entities · pre_fig_relations · '
+                f'pre_global_entities · pre_global_relations · pre_runs</div>',
+                unsafe_allow_html=True)
+            if st.button(
+                "🗑 Clear ALL preprocessed data for this document",
+                key="pre_mgmt_clear"
+            ):
+                _pre.clear_preprocessing(dh)
+                st.success("Preprocessed data cleared.")
+                st.rerun()
